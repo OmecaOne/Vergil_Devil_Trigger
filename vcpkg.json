@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "vergilsindeviltrigger",
+  "version-string": "2.0.0.0",
+  "dependencies": [
+    "clib-util",
+    "clib-utils-qtr",
+    "directxmath",
+    "directxtk",
+    "fmt",
+    "nlohmann-json",
+    "rapidcsv",
+    "simpleini",
+    "skse-mcp",
+    "spdlog",
+    "toml11",
+    "xbyak"
+  ],
+  "builtin-baseline": "e54ef0fcc9a82033a61e51002552a910a5d57282"
+}
