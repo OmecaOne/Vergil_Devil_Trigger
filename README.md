@@ -65,6 +65,10 @@ folder `Vergil's Sin Devil Trigger` there (another name: `-DMOD_NAME="<name>"`, 
 - [VR3039x](https://www.nexusmods.com/profile/VR3039x?gameId=1704): VSDT Equip Fix (their SKSE rebuild of this mod's 1.3). Reused with
   their permission: the crash prevention for a banish during an attack (the disable waits until the attack ends) and the idea to
   copy the player's perks onto the doppelganger.
+- Darenii ([Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/104559)): the cold fire hand flames and
+  ground fire hazard used at the summon and banish, and the body double's cold fire spells.
+- ap05 (Judgement Cut End - ap05's Remake): effects, sounds and meshes the mod builds on.
+- Kittytail: the arrival streak mesh (Wizarding Traversal) and the BodyRushingFireEffect flames of the devil form.
 
 ## License
 GPL-3.0 with the modding exceptions in [`EXCEPTIONS`](EXCEPTIONS) (from the libxse plugin template).
