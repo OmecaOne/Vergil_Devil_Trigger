@@ -14,15 +14,18 @@ together with the meshes, textures, sounds, Open Animation Replacer sections and
 
 ## Runtime requirements
 - Skyrim SE 1.5.97 or AE 1.6.640+/1.7.x: one DLL for all of them, addresses and struct layouts are chosen at launch.
-  Tested on 1.7.104; other versions are untested. The plugin's log (`VergilSinDevilTrigger.log`) names the game version it runs on.
+  Tested on 1.7.104, partly on 1.5.97; 1.6.x is untested. The plugin's log (`VergilSinDevilTrigger.log`) names the game version it runs on.
 - [SKSE64](https://skse.silverlock.org/)
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
+- [Open Animation Replacer](https://www.nexusmods.com/skyrimspecialedition/mods/92109) 3.1.0 or newer: plays the shout clips and tells
+  the DLL when they start. With an older version (or when another mod's shout animation wins) the DLL acts 0.6 s after the key
+  press without the clip and logs a warning.
 - Optional: [SKSE Menu Framework](https://www.nexusmods.com/skyrimspecialedition/mods/120352) (in-game settings page),
   [Precision](https://www.nexusmods.com/skyrimspecialedition/mods/72347) (ghost shield against arrows and spells),
   [True Directional Movement](https://www.nexusmods.com/skyrimspecialedition/mods/51614) (lock-on target for the doppelganger).
 
 The mod's other requirements (animations, effects, masters of the ESP) are listed on the Nexus page.
-[Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/104559) is optional for the DLL: without it the summon's cold
+[Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/85425) is optional for the DLL: without it the summon's cold
 fire and the body double's cold fire spells are left out.
 
 ## Building
@@ -65,7 +68,7 @@ folder `Vergil's Sin Devil Trigger` there (another name: `-DMOD_NAME="<name>"`, 
 - [VR3039x](https://www.nexusmods.com/profile/VR3039x?gameId=1704): VSDT Equip Fix (their SKSE rebuild of this mod's 1.3). Reused with
   their permission: the crash prevention for a banish during an attack (the disable waits until the attack ends) and the idea to
   copy the player's perks onto the doppelganger.
-- Darenii ([Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/104559)): the cold fire hand flames and
+- Darenii ([Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/85425)): the cold fire hand flames and
   ground fire hazard used at the summon and banish, and the body double's cold fire spells.
 - ap05 (Judgement Cut End - ap05's Remake): effects, sounds and meshes the mod builds on.
 - Kittytail: the arrival streak mesh (Wizarding Traversal) and the BodyRushingFireEffect flames of the devil form.

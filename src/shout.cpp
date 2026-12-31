@@ -109,7 +109,7 @@ namespace
 		}
 	}
 
-	// a tap's clip normally starts at once; when it doesn't come (exhale refused, staggered), the world follows the flag anyway
+	// a tap whose clip was dropped for a newer press: the world follows the flag anyway
 	constexpr int kSyncFallbackMs = 1500;
 
 	// the clip's stage; a refused transformation (magicka) cuts the clip
@@ -161,6 +161,12 @@ namespace
 	constexpr int kMaxRetries = 3;
 	constexpr int kRetryMs = 120;
 
+	// No clip marker by then (30 ms + the retries = 390 ms at most, plus some frames): the press's stage runs without the clip.
+	// Happens when OAR is older than 3.1.0 (2.x has no functions, so no marker; 3.0.x misreads IsEquippedShout), another mod's shout clip
+	// wins, or the graph refuses the exhale.
+	constexpr int kClipWaitMs = 600;
+	std::uint32_t g_fallbackPress = 0;  // main thread: the last press whose stage ran without its clip
+
 	void SendExhale(std::uint32_t a_press);
 	void RetryExhale(std::uint32_t a_press, const char* a_why);
 
@@ -172,6 +178,24 @@ namespace
 		}
 		if (g_reqClip >= 0) {
 			Cast(a_player, g.requestSpell[g_reqClip]);
+		}
+	}
+
+	// main thread: kClipWaitMs after a decided press
+	void ClipFallback(std::uint32_t a_press, int a_clip)
+	{
+		const auto fired = g_pressFired.load();
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		if (!player || player->IsDead() || (fired != UINT32_MAX && fired >= a_press)) {
+			return;  // its clip started, or a newer press's clip did
+		}
+		g_fallbackPress = a_press;
+		logger::warn("shout: no {} clip within {} ms: done without it (Open Animation Replacer older than 3.1.0, or another mod's shout animation?)",
+			kClipName[a_clip], kClipWaitMs);
+		if (a_clip == kTransform || a_clip == kUntransform) {
+			RunPayload(player, a_clip);
+		} else {
+			Doppel::Sync("no clip");
 		}
 	}
 
@@ -206,6 +230,7 @@ namespace
 		logger::info("shout: {} ({}, weapon {}) -> {} clip; shoutStart {}", a_hold ? "hold" : "tap", StateName(), drawn ? "drawn" : "sheathed",
 			kClipName[g_reqClip], start ? "accepted" : "refused");
 		Later(30, [a_press]() { SendExhale(a_press); });
+		Later(kClipWaitMs, [a_press, clip]() { ClipFallback(a_press, clip); });
 		if (!a_hold) {
 			Later(kSyncFallbackMs, []() { Doppel::Sync("fallback after the tap"); });
 		}
@@ -332,6 +357,10 @@ namespace
 		g_clip.fired = true;
 		g_playerClipFired = true;  // from now on a new press cuts the clip
 		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (g_clip.press != 0 && g_clip.press == g_fallbackPress) {
+			logger::info("shout: {} clip came late; its stage already ran", kClipName[g_clip.clip]);
+			return;
+		}
 		logger::info("shout: {} clip {}", kClipName[g_clip.clip], a_when);
 		RunPayload(player, g_clip.clip);
 	}
