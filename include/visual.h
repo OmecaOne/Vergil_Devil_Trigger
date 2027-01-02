@@ -24,6 +24,9 @@ namespace Visual
 	// look first (fade shaders 0xD7F / 0xD80), then the swap; without it (loads, the doppelganger) the swap is instant
 	void SetCostume(RE::Actor* a_actor, bool a_on, bool a_fade = false);
 
+	// any thread: the actor shows the costume (not while it still forms or dissolves as a layer)
+	[[nodiscard]] bool IsDressed(RE::FormID a_actor);
+
 	// before a save loads / new game: forget every actor's state
 	void Reset();
 

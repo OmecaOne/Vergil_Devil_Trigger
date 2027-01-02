@@ -25,9 +25,10 @@ namespace Settings
 		float       max;
 		const char* format;  // slider format; nullptr = checkbox (0/1, written as true/false)
 		float       defaultValue;
-		const char* section = nullptr;  // INI section and menu header; nullptr = SinDevilTrigger
+		const char* section = nullptr;  // INI section; nullptr = SinDevilTrigger
 		bool        isKey = false;      // a key / button code (input.h; 0 = none): the menu captures it instead of a slider
 		const char* choices = nullptr;  // '|'-separated names of the values 0, 1, …: radio buttons instead of a slider
+		const char* page = nullptr;     // menu page; nullptr = the section's
 	};
 
 	// every option the menu shows, in menu order

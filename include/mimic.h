@@ -9,7 +9,8 @@
 //   dodges) are refused in its NotifyAnimationGraph (doppel.cpp calls AllowCloneEvent); stops pass. After that it fights alone.
 //   Held block: from the player's blockStart until the player stops blocking, the AI stays held whatever the idle time, the clone's
 //   own blockStop is refused, and Tick sends blockStart again if the clone left its block.
-// - Dodges: DMCO's one "Dodge" event takes its direction from graph variables (Dodge_Angle, Dodge_Direction, MCO_nextdodge); the
+// - Dodges are copied only while the recall key is held (the clone moves with the player); otherwise they neither reach the clone nor
+//   hold its AI. With the ghost setting its own dodges are always refused. DMCO's one "Dodge" event takes its direction from graph variables (Dodge_Angle, Dodge_Direction, MCO_nextdodge); the
 //   player's values and heading are copied onto the clone before the send.
 // - Jumps: Jump*Start events are copied; when the clone's graph accepts one, its controller gets the jump (wantState kJumping +
 //   the player's jumpHeight), so jump attacks (BFCO) find the clone in jump state.
@@ -29,6 +30,8 @@
 //   before OAR's hook runs; OAR keys its replacements by original index only, finds none and leaves the clip alone (no condition
 //   evaluation, no variant roll, no interruptible / loop / echo swap). Deactivate writes the true original index back (generators are
 //   reused). Only single-play clips (attacks, dodges; not idles or ready stances) and only replaced ones are forced.
+// - Taunt cancel (player, no clone needed): a dodge or block start during any combat idle clip ends the clip and then plays; the graph
+//   alone drops both until the clip is over.
 // Hooks (kPostLoad, so they wrap OAR's): hkbClipGenerator vtable Activate 0x4 / Deactivate 0x7, PlayerCharacter vtable 3
 // (IAnimationGraphManagerHolder) slot 1 NotifyAnimationGraph.
 // Threads: clip hooks run on animation threads, graph events on any thread; the clone is a handle there, looked up on the main thread.
@@ -54,8 +57,9 @@ namespace Mimic
 	void SetSyncHeld(bool a_on);        // the recall key held (doppel.cpp SyncHold): the clone's own moves refused for as long as it is held
 	void Tick();                        // main thread, doppel tick (250 ms): held block renewed; out of combat the clone draws / sheathes with the player
 
-	// doppel.cpp, the clone's NotifyAnimationGraph (any thread): false = refuse this event of its own (the player is acting)
-	[[nodiscard]] bool AllowCloneEvent(RE::Actor* a_clone, const RE::BSFixedString& a_event);
+	// doppel.cpp, the clone's NotifyAnimationGraph (any thread): false = refuse this event of its own (the player is acting, or its own
+	// dodge while it is a ghost)
+	[[nodiscard]] bool AllowCloneEvent(RE::Actor* a_clone, const RE::BSFixedString& a_event, bool a_ghost);
 
 	bool PerformAction(RE::Actor* a_actor, RE::DefaultObjectID a_action);  // main thread: TESActionData + PerformAction
 }

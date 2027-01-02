@@ -141,6 +141,9 @@ namespace
 					} else if (g_recallHeld && !g_shifted && InGameplay()) {
 						SKSE::GetTaskInterface()->AddTask([]() { Doppel::RecallByKey(); });
 					}
+					if (g_recallHeld) {
+						SKSE::GetTaskInterface()->AddTask([]() { Doppel::SyncKey(false); });
+					}
 					g_recallHeld = false;
 					g_syncOn = false;
 					continue;
@@ -161,7 +164,10 @@ namespace
 					g_recallHeld = InGameplay();
 					g_shifted = false;
 					if (g_recallHeld) {  // tap or hold, it's a sync: the player's sparks at the press, not at the release
-						SKSE::GetTaskInterface()->AddTask([]() { Doppel::RecallPressFx(); });
+						SKSE::GetTaskInterface()->AddTask([]() {
+							Doppel::SyncKey(true);
+							Doppel::RecallPressFx();
+						});
 					}
 					continue;
 				}
@@ -175,8 +181,17 @@ namespace
 						continue;
 					}
 				}
-				if (taunt > 0 && static_cast<int>(CodeOf(button)) == taunt && InGameplay()) {
-					SKSE::GetTaskInterface()->AddTask([]() { Doppel::TauntByKey(); });
+				// a taunt mod's hotkey stays the mod's own (also when ours is the same key), except with the recall key held; no recall at
+				// that key's release then. Our key on another input: a plain taunt, with the recall key held the dance
+				const int modTaunt = Doppel::TauntModKey();
+				if (modTaunt > 0 && code == modTaunt) {
+					if (g_recallHeld && InGameplay()) {
+						g_shifted = true;
+						SKSE::GetTaskInterface()->AddTask([]() { Doppel::TauntByMod("hotkey"); });
+					}
+				} else if (taunt > 0 && code == taunt && InGameplay()) {
+					g_shifted = g_recallHeld;
+					SKSE::GetTaskInterface()->AddTask([dance = g_recallHeld]() { dance ? Doppel::TauntByKey() : Doppel::PlainTaunt(); });
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;

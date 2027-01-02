@@ -4,6 +4,7 @@
 // - Transformation (transform.cpp): the Sin Devil Trigger form's stages, size, costume driver, end conditions, 1.3 save cleanup.
 // - Magicka cost (cost.cpp): drain while transformed, activation cost.
 // - Visual override (visual.cpp): the costume drawn over the worn gear, its fade in / out.
+// - Yamato (yamato.cpp): Chaos Yamato's scabbard comes and goes with the sword; devil sword models in the form (optional).
 // - Doppelganger (doppel.cpp): the summoned flag, spawn / banish of the player copy, gear, combat style, its keys and effects.
 // - Mimic (mimic.cpp): the clone copies the player's moves, casts and OAR picks.
 // - Mute (mute.cpp): the doppelganger never speaks (DialogueItem hook).
@@ -20,8 +21,10 @@
 #include "mute.h"
 #include "settings.h"
 #include "shout.h"
+#include "taunt.h"
 #include "transform.h"
 #include "visual.h"
+#include "yamato.h"
 
 namespace
 {
@@ -35,6 +38,8 @@ namespace
 		Shout::Reset();
 		Doppel::Reset();
 		Mimic::Reset();
+		Yamato::Reset();
+		Taunt::Reset();
 	}
 
 	// data loaded: INI + forms; before a load: reset; after a load / new game: per-save setup
@@ -55,14 +60,17 @@ namespace
 			}
 			Settings::Load();
 			Visual::OnDataLoaded();
+			Yamato::OnDataLoaded();
 			Transform::OnDataLoaded();
 			Doppel::OnDataLoaded();
 			Shout::OnDataLoaded();
+			Taunt::OnDataLoaded();
 			Menu::Register();
 			Input::Install();
 			break;
 		case SKSE::MessagingInterface::kSaveGame:
 			Doppel::OnSave();
+			Taunt::OnSave();
 			if (Doppel::IsSummoned()) {  // check: the save's name carries the player's name, not base 0x7's
 				logger::info("saved with the doppelganger out: {}", a_message->data ? static_cast<const char*>(a_message->data) : "?");
 			}
@@ -77,6 +85,7 @@ namespace
 			}
 			Settings::OnGameLoaded();
 			Shout::OnGameLoaded();
+			Yamato::OnGameLoaded();  // before the costumes: the devil models
 			Transform::OnGameLoaded();
 			Doppel::OnGameLoaded();
 			break;
@@ -89,8 +98,8 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	// CommonLib-NG 16 opens <plugin>.log itself by default; SetupLog below would then fail to rotate the open file and throw
-	// (SKSE: "fatal error occurred while loading plugin"). Logging is SetupLog's job. Trampoline: visual.cpp's two call hooks + doppel.cpp's melee hit hook.
-	SKSE::Init(a_skse, { .log = false, .trampoline = true, .trampolineSize = 64 });
+	// (SKSE: "fatal error occurred while loading plugin"). Logging is SetupLog's job. Trampoline: two call hooks each in visual.cpp, yamato.cpp and doppel.cpp (melee hit).
+	SKSE::Init(a_skse, { .log = false, .trampoline = true, .trampolineSize = 128 });
 	clib_utilsQTR::SetupLog();
 
 	// names the build and the game version, so a bug report's log shows both
@@ -100,6 +109,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	if (!Visual::Install()) {
 		logger::error("visual: hooks not installed; the costume won't be drawn");
 	}
+	Yamato::Install();
 	Shout::Install();
 	Mute::Install();
 	Doppel::Install();

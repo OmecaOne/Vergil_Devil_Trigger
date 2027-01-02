@@ -7,7 +7,7 @@ endif()
 # Edit for each plugin. PLUGIN_NAME is also the DLL name.
 set(PLUGIN_NAME "VergilSinDevilTrigger")
 set(PLUGIN_AUTHOR "OmecaOne")
-project(${PLUGIN_NAME} VERSION 2.0.0.0 LANGUAGES CXX RC)
+project(${PLUGIN_NAME} VERSION 2.1.0.0 LANGUAGES CXX RC)
 
 option(DEPLOY_TO_MO2 "Copy the build into the mod folder MOD_NAME under %SKYRIM_MODS_FOLDER%" ON)
 set(MOD_NAME "Vergil's Sin Devil Trigger" CACHE STRING "Mod folder under %SKYRIM_MODS_FOLDER% that receives the DLL")

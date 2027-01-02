@@ -58,9 +58,13 @@ namespace Doppel
 
 	// main thread: the flag
 	[[nodiscard]] bool IsSummoned();
+	[[nodiscard]] bool IsShown();  // main thread: the clone is visible (a summon shows it at the clip's sound cue)
 	void               OnSave();  // before the save is written: the player's name back on base 0x7 if a clone reset it
 	void               OnEffectUpdate(RE::ActiveEffect* a_effect, float a_delta);  // any thread: vsdtdoppeloutMGEF on the player pays the cost / counts the duration (stops with the world)
 	void               HoldGhost(int a_ms, const char* a_why);  // the shown clone ghosted for a moment, whatever the setting (the player's SDT blast)
+	void               OnTauntCancelled();  // main thread: the player dodged / blocked out of the taunt: the dance stops at once
+	bool               InDance();  // any thread: the dance runs (the enemies it draws must not make the clone fight)
+	bool               DanceHeld();  // any thread: and its clip has started on the clone
 	bool               Dancing();  // the taunt runs or the taunt key waits for it: the taunt handles the clone's weapon (mimic.cpp leaves it alone)
 	void               OnPlayerSneak(bool a_sneaking);  // main thread: the player's graph sent SneakStart / SneakStop (mimic.cpp): the clone follows at once
 
@@ -69,7 +73,11 @@ namespace Doppel
 	void RecallByKey();           // the shown clone back beside the player, where a summon shows it
 	void SyncHold(bool a_on);     // recall key held (on) / let go (off): the shown clone moves with the player's input
 	void ShiftByKey();            // the player and the shown clone swap places (recall key held + shift key)
-	void TauntByKey();            // the SSS taunt (summons first if needed)
+	void SyncKey(bool a_down);    // the recall key went down / up: while it is down a taunt mod's taunt becomes ours
+	int  TauntModKey();           // any thread: the loaded taunt mod's hotkey (key code), <= 0 = none
+	void TauntByMod(const char* a_how);  // a taunt mod's hotkey or power was used: our taunt if the recall key is down
+	void PlainTaunt();            // taunt key without the recall key: the combat idle only (the moveset's taunt)
+	void TauntByKey();            // taunt key with it: the SSS taunt, the doppelganger dances (summons first if needed)
 	void TapSyncFx(const char* a_what);  // a shout press was decided as a summon / banish tap: the player's sync sparks + sound
 
 	// main thread: a tap of the shout; flips the flag (pays the cost) and returns the clip to play
@@ -78,6 +86,10 @@ namespace Doppel
 	// main thread: the world follows the flag (spawn / banish); does nothing when it already matches. a_cue: called from the summon
 	// clip, so a new clone stays invisible until the clip's summon sound (annotation SoundPlay.doppelsummonsfx); else it shows at once
 	void Sync(const char* a_when, bool a_cue = false);
+
+	// main thread: a new clone that waits for the summon sound cue shows now (moveset summon clips have no cue)
+	void SummonCue(const char* a_why);
+	void StreaksFromHand();  // the summon clip's arrival streaks, from the player's hand
 
 	// main thread: the player's transform / untransform clip started; the clone plays its own copy and changes its look at the
 	// player's stage time (a_stageMs after now)

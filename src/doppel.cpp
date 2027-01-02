@@ -4,9 +4,11 @@
 #include "doppel.h"
 #include "mimic.h"
 #include "shout.h"
+#include "taunt.h"
 #include "transform.h"
 #include "util.h"
 #include "visual.h"
+#include "yamato.h"
 
 #include "PrecisionAPI.h"
 #include <CLibUtilsQTR/Hooks.hpp>
@@ -18,11 +20,6 @@
 #include <shared_mutex>
 #include <thread>
 #include <tuple>
-
-namespace Doppel
-{
-	void StreaksFromHand();  // defined below (summon streaks), called from the cue sink
-}
 
 namespace
 {
@@ -39,6 +36,7 @@ namespace
 		RE::SpellItem*          selfDestruct = nullptr;    // vsdtdoppelselfdestructSP 0x88A (chain lightning)
 		RE::TESBoundObject*     coldBlast = nullptr;       // Flames of Coldharbour 0x87F cold fire explosion (placed at the decoy: visible blast)
 		RE::SpellItem*          timeSlow = nullptr;        // vsdtimeslowSP 0x813 (on the player)
+		RE::TESGlobal*          danceGate = nullptr;       // sdtdancegate 0x800: 1 = a combat idle may become the EX Taunt clip, 2 = the dance runs (OAR conditions)
 		RE::TESGlobal*          cooldown = nullptr;        // sdtcooldown 0x87B (1.3; the summon sound's condition)
 		RE::SpellItem*          doppelSpell = nullptr;  // vsdtdoppelSP 0x819 on the clone from its setup: OAR "Doppelganger Exclusive Animations"
 		RE::EffectSetting*      doppelEffect = nullptr; // vsdtdoppelMGEF 0x81A (the mode's cost effect and its shader skip an actor with it)
@@ -108,6 +106,8 @@ namespace
 	std::uint32_t     g_run = 0;         // ticks of an older clone stop
 	bool              g_packageLogged = false;
 	bool              g_revealed = false;  // the clone is visible (alpha 0.5), after the clip's sound cue or at once
+	std::atomic<bool> g_taunt{ false };    // the dance runs (set by SetTaunt)
+	std::atomic<bool> g_dancing{ false };  // and the clone's dance clip has started: nothing but a hit may end it (HoldDance)
 	bool              g_waitCue = false;   // the clone waits for the summon clip's sound cue
 	bool              g_auraLost = false;  // logged once: the aura's shader is gone from the shown clone
 	bool              g_setUp = false;        // set up with its 3D at the hidden spot: may be shown
@@ -473,8 +473,8 @@ namespace
 				if (a_event == stagger && Steady(static_cast<RE::Character*>(a_this))) {
 					return true;  // "handled": the sender sees no failure
 				}
-				if (!Mimic::AllowCloneEvent(static_cast<RE::Character*>(a_this), a_event)) {
-					return false;  // its combat AI's own attack / block / dodge while the player acts: the AI sees a failed start
+				if (!Mimic::AllowCloneEvent(static_cast<RE::Character*>(a_this), a_event, g_ghost.load(std::memory_order_relaxed))) {
+					return false;  // its own attack / block / dodge while the player acts, or a ghost's dodge: the AI sees a failed start
 				}
 			}
 			return func(a_this, a_event);
@@ -792,12 +792,13 @@ namespace
 	}
 
 	// A hand of the clone that doesn't hold what the player's holds: equipped again. The equip lands a few frames later, so the same
-	// mismatch isn't acted on again for a second.
+	// mismatch isn't acted on again for a second; one that keeps coming back (something else empties the hand) only every 5 s.
 	struct HandState
 	{
 		RE::TESForm*      want = nullptr;
 		RE::TESForm*      have = nullptr;
 		Clock::time_point retryAt{};
+		int               repeats = 0;
 	};
 	HandState g_handState[3];  // right, left, voice
 
@@ -805,10 +806,12 @@ namespace
 	{
 		auto&      st = g_handState[a_slot];
 		const auto now = Clock::now();
-		if (st.want == a_want && st.have == a_have && now < st.retryAt) {
+		const bool same = st.want == a_want && st.have == a_have;
+		if (same && now < st.retryAt) {
 			return true;
 		}
-		st = { a_want, a_have, now + std::chrono::seconds(1) };
+		const int repeats = same && now - st.retryAt < std::chrono::seconds(3) ? st.repeats + 1 : 0;
+		st = { a_want, a_have, now + std::chrono::seconds(repeats < 3 ? 1 : 5), repeats };
 		return false;
 	}
 
@@ -945,6 +948,8 @@ namespace
 	// equip slot +0x20, slot mask +0x28), and asks each candidate CheckShouldEquip (vfunc 0x0F, called from the inventory's equipment
 	// update) before it can be chosen. For the clone only, a weapon or spell candidate passes only when it is the player's item in that
 	// same hand, so the AI fights with exactly the player's hands (sword right, Flames left: swings right, casts left) and never swaps.
+	// A spell without a use in this fight (a ward when no enemy casts) never becomes a candidate, and a hand without a candidate is emptied:
+	// SyncHand filled it again, over and over. EmptySlot below refuses that; the AI counts the hand as done either way and fights on.
 	// Runs on the AI threads: the player's hands and the clone's handle are published from the main thread (PublishHands).
 
 	std::atomic<std::uint32_t> g_aiClone{ 0 };  // native handle of the clone while it's out (0 none)
@@ -999,22 +1004,31 @@ namespace
 		return form == right || form == left;  // both hands (two-handers, bows) or either hand
 	}
 
-	bool ShouldEquip(RE::CombatInventoryItem* a_this, RE::CombatController* a_controller)
+	const GateEntry* GateOf(const RE::CombatInventoryItem* a_item)
 	{
-		const auto    vtbl = *reinterpret_cast<const std::uintptr_t*>(a_this);
-		ShouldEquip_t func = nullptr;
+		const auto vtbl = *reinterpret_cast<const std::uintptr_t*>(a_item);
 		for (std::size_t i = 0; i < g_gateCount; ++i) {
 			if (g_gate[i].vtbl == vtbl) {
-				func = g_gate[i].func;
-				break;
+				return &g_gate[i];
 			}
 		}
-		if (!func) {
-			return false;  // unreachable: only patched vtables call this
-		}
+		return nullptr;  // unreachable: only patched vtables call the function below
+	}
+
+	bool IsCloneController(const RE::CombatController* a_controller)
+	{
 		const auto clone = g_aiClone.load();
-		if (!clone || !a_controller || a_controller->attackerHandle.native_handle() != clone) {
-			return func(a_this, a_controller);
+		return clone && a_controller && a_controller->attackerHandle.native_handle() == clone;
+	}
+
+	bool ShouldEquip(RE::CombatInventoryItem* a_this, RE::CombatController* a_controller)
+	{
+		const auto* gate = GateOf(a_this);
+		if (!gate) {
+			return false;
+		}
+		if (!IsCloneController(a_controller)) {
+			return gate->func(a_this, a_controller);
 		}
 		const bool allowed = AllowedForClone(a_this);
 		if (auto* form = a_this->item) {
@@ -1026,7 +1040,30 @@ namespace
 					a_this->itemSlot.slot, allowed ? "allowed" : "refused");
 			}
 		}
-		return allowed && func(a_this, a_controller);
+		return allowed && gate->func(a_this, a_controller);
+	}
+
+	// Emptying a hand: ActorEquipManager's "unequip whatever is in this slot" (37949, 38905), which the combat AI's equip step calls for a
+	// hand it has no candidate for. Refused for the clone while that hand holds what the player holds there.
+	using EmptySlot_t = void (*)(RE::ActorEquipManager*, RE::Actor*, const RE::BGSEquipSlot*, bool);
+	EmptySlot_t                g_origEmptySlot = nullptr;
+	std::atomic<std::uint32_t> g_emptyRefused{ 0 };  // per summon
+
+	void EmptySlot(RE::ActorEquipManager* a_manager, RE::Actor* a_actor, const RE::BGSEquipSlot* a_slot, bool a_flag)
+	{
+		const auto clone = g_aiClone.load();
+		if (clone && a_actor && a_slot && (a_slot == g.leftSlot || a_slot == g.rightSlot) && a_actor->GetHandle().native_handle() == clone) {
+			const bool left = a_slot == g.leftSlot;
+			const auto* held = a_actor->GetEquippedObject(left);
+			if (held && held == g_aiHand[left ? 1 : 0].load()) {
+				if (g_emptyRefused.fetch_add(1) == 0) {
+					logger::info("doppel AI: wanted to empty the {} hand, {:08X} \"{}\" kept (first of this clone)", left ? "left" : "right",
+						held->GetFormID(), held->GetName());
+				}
+				return;
+			}
+		}
+		g_origEmptySlot(a_manager, a_actor, a_slot, a_flag);
 	}
 
 	// Weapon pickup: with fists (the player's empty hands) the combat AI counts the clone as disarmed, and its acquire-weapon branch
@@ -1058,7 +1095,10 @@ namespace
 		const REL::Relocation<std::uintptr_t> acquire{ RELOCATION_ID(46341, 47583) };
 		g_origAcquire = reinterpret_cast<AcquireEnter_t>(clib_utilsQTR::write_prologue_hook(acquire.address(), AcquireWeaponEnter));
 		logger::info("doppel: weapon pickup guard {}", g_origAcquire ? "installed" : "FAILED");
-		// slot 0x0F of every weapon / spell / staff candidate class (verified on 1.7.104: each holds its own CheckShouldEquip)
+		const REL::Relocation<std::uintptr_t> empty{ RELOCATION_ID(37949, 38905) };
+		g_origEmptySlot = reinterpret_cast<EmptySlot_t>(clib_utilsQTR::write_prologue_hook(empty.address(), EmptySlot));
+		logger::info("doppel: empty hand guard {}", g_origEmptySlot ? "installed" : "FAILED");
+		// slot 0x0F of every weapon / spell / staff candidate class (verified on 1.7.104)
 		const std::array<REL::VariantID, 1>* vtbls[] = {
 			&RE::VTABLE_CombatInventoryItemMelee,
 			&RE::VTABLE_CombatInventoryItemRanged,
@@ -1367,7 +1407,7 @@ namespace
 	void Defend(RE::Actor* a_clone, RE::Actor* a_attacker, const char* a_why)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
-		if (!g_revealed || !player || a_clone->IsDead() || a_clone->IsInCombat()) {
+		if (!g_revealed || !player || g_taunt || a_clone->IsDead() || a_clone->IsInCombat()) {
 			return;
 		}
 		if (!a_attacker) {
@@ -1800,6 +1840,10 @@ namespace
 		std::uint32_t length = 0;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
 			std::uint32_t size = 0;
+			if (type == Yamato::kRecord) {
+				Yamato::Load(a_intfc);
+				continue;
+			}
 			if (type != kNameRecord || version != 1 || !a_intfc->ReadRecordData(size) || size > 256) {
 				continue;
 			}
@@ -2365,12 +2409,12 @@ namespace
 	// 1.3 (vsdtsync5, needs a taunt mod): with the doppelganger out, the player's combat idle is replaced by OAR "EX Taunt" (33 s, voice,
 	// Yamato), the clone placed in front (1.3's offset) plays its own combat idle, replaced by "Doppelganger Exclusive Animations" (dance,
 	// music); at the end the player's slash dispels it and heals 20 % of its health. Here: the taunt key plays the combat idle (CombatIdleABC,
-	// what Taunt Your Enemies plays), summoning first if needed; any taunt mod's combat idle works the same way. The start is the EX Taunt
+	// what Taunt Your Enemies plays). Without the sync key that's all (the moveset's own combat idles); with it the gate lets the EX Taunt clip
+	// through and the doppelganger is summoned first if needed. Any taunt mod's combat idle works the same way. The start is the EX Taunt
 	// clip's first annotation (PIE.$SDTtauntV1, only in those clips), the end its PIE.$SDTtauntV2 at 28.40 s: the blade (WEAPON bone +Y,
 	// forward kinematics) enters the top of the doppel's head there. The dance's root motion ends at (+42.9, -55.7) in the clone's frame
 	// (21.7 s), so from 1.3's spot with the player's heading the clone stands at (0.2, 77.2) in front of the player: the overhead cut
 	// comes straight down through it (head 28.40 s, mid torso 28.43 s, feet 28.50 s).
-	bool              g_taunt = false;
 	Clock::time_point g_tauntStart{};
 	Clock::time_point g_danceCue{};      // the clone's dance clip's first cue (PIE.$SDTtauntdance), main thread
 	Clock::time_point g_playerCue{};     // the player's EX Taunt clip's first cue (PIE.$SDTtauntV1), main thread
@@ -2388,10 +2432,116 @@ namespace
 		return g_worldSeconds;
 	}
 
+	// A hit can push you or the clone out of line without ending the clips, so from the 27th heartbeat (27 s) you turn to the clone, done
+	// before the slash (28.4 s). In line, as the dance ends, there is nothing to turn.
+	constexpr int    kFaceBeat = 27;
+	constexpr int    kMagickaBeat = 8;  // seconds into the dance, about the length of a plain taunt
+	constexpr float  kFaceSpeed = 4.0f;  // rad/s: half a turn in 0.8 s
+	std::atomic<int> g_tauntBeats{ 0 };
+
+	void FaceClone();
 	void TauntStarted(const char* a_how);
 	void TauntSlash();
 	void CloneDance(RE::FormID a_id, int a_try, Clock::time_point a_start);
 	bool g_tauntPrep = false;  // the taunt key waits for the clone and the player (both drawn)
+
+	// ===== Other taunt mods =====
+	// They play the same combat idle, so their taunt keeps its own clip unless the recall / sync key is held: OAR's EX Taunt section needs the
+	// gate global at 1. While it is, the effect that plays their idle fails its added condition (its script never runs; the spell's other
+	// effects still do) and our taunt runs instead, with the summon and the waits. Remote Interactions casts Taunt Your Enemies' spell.
+	// The clone's dance section needs the gate above 0, so its combat idles outside the taunt stay its moveset's.
+	struct TauntMod
+	{
+		const char*    file;
+		RE::FormID     spell;
+		RE::FormID     effect;  // its script plays the combat idle
+		RE::FormID     hotkey;  // global with the key code, 0 = none
+		RE::SpellItem* form = nullptr;
+	};
+	TauntMod g_tauntMods[] = {
+		{ "Taunt Your Enemies.esp", 0xD65, 0xD63, 0x814 },
+		{ "AbilityTaunt.esp", 0xD62, 0xD63, 0 },
+	};
+	RE::TESGlobal* g_tauntHotkey = nullptr;  // set at data load
+	bool           g_syncKeyDown = false;    // main thread: the recall key is down, tap or hold
+	bool           g_ownTaunt = false;       // main thread: our combat idle was sent, its clip hasn't started yet
+
+	bool KnowsShout()
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		return player && g.shout && player->HasShout(g.shout);
+	}
+
+	void UpdateGate()
+	{
+		if (g.danceGate) {
+			const bool open = g_ready && (g_ownTaunt || g_tauntPrep || (g_syncKeyDown && KnowsShout()));
+			g.danceGate->value = open ? 1.0f : g_taunt ? 2.0f : 0.0f;
+		}
+	}
+
+	// The enemies the dance draws put the clone into combat, and its combat AI would walk, turn, swap hands or strike out of the dance.
+	// While the dance clip plays: it stands still, its hands aren't touched (Tick) and its own graph events are refused
+	// (Mimic::AllowCloneEvent).
+	void HoldDance(bool a_on)
+	{
+		if (g_dancing.exchange(a_on) != a_on) {
+			if (auto* clone = CloneRef(g_clone)) {
+				CallMethod(clone, "Actor", "SetDontMove", {}, static_cast<bool>(a_on));
+			}
+		}
+	}
+
+	void SetTaunt(bool a_on)
+	{
+		g_taunt = a_on;
+		UpdateGate();
+		if (!a_on) {
+			HoldDance(false);
+			Taunt::DanceEnded();
+		}
+	}
+
+	void SetOwnTaunt(bool a_on)
+	{
+		g_ownTaunt = a_on;
+		UpdateGate();
+	}
+
+	void SetTauntPrep(bool a_on)
+	{
+		g_tauntPrep = a_on;
+		UpdateGate();
+	}
+
+	void FindTauntMods()
+	{
+		auto* data = RE::TESDataHandler::GetSingleton();
+		for (auto& mod : g_tauntMods) {
+			if (!data->LookupModByName(mod.file)) {
+				continue;
+			}
+			mod.form = data->LookupForm<RE::SpellItem>(mod.spell, mod.file);
+			auto* effect = data->LookupForm<RE::EffectSetting>(mod.effect, mod.file);
+			int   gated = 0;
+			for (std::uint32_t i = 0; mod.form && effect && i < mod.form->effects.size(); ++i) {
+				if (auto* item = mod.form->effects[i]; item && item->baseEffect == effect) {
+					auto* condition = new RE::TESConditionItem();
+					condition->data.functionData.function = RE::FUNCTION_DATA::FunctionID::kGetGlobalValue;
+					condition->data.functionData.params[0] = g.danceGate;
+					condition->data.comparisonValue.f = 0.0f;
+					condition->next = item->conditions.head;
+					item->conditions.head = condition;
+					++gated;
+				}
+			}
+			if (mod.hotkey) {
+				g_tauntHotkey = data->LookupForm<RE::TESGlobal>(mod.hotkey, mod.file);
+			}
+			logger::info("doppel: taunt mod {}: spell {}, {} effect(s) gated, hotkey {}", mod.file, mod.form ? "found" : "missing", gated,
+				mod.hotkey ? (g_tauntHotkey ? "found" : "missing") : "none");
+		}
+	}
 
 	// The dance was made for empty hands (as in DMC5), but it is the clone's combat idle, which needs the weapon out, and a player
 	// teammate can't sheathe while the player's weapon is out (the sheathe action and Papyrus SheatheWeapon are refused). So the held
@@ -2519,9 +2669,7 @@ namespace
 		{
 			if (a_event && a_event->holder && a_event->holder->IsPlayerRef() && IsCue(a_event->tag, a_event->payload)) {
 				SKSE::GetTaskInterface()->AddTask([]() {
-					if (g_waitCue) {
-						Reveal("summon sound cue");
-					}
+					Doppel::SummonCue("summon sound cue");
 				});
 			}
 			if (a_event && a_event->holder && a_event->holder->IsPlayerRef()) {
@@ -2535,8 +2683,28 @@ namespace
 				} else if (g_taunt && IsEvent(a_event->tag, a_event->payload, "PIE", "$SDTtauntAlive")) {
 					std::scoped_lock lock(g_drainLock);
 					g_tauntAlive = g_worldSeconds;
+					const int beat = ++g_tauntBeats;
+					if (beat == kFaceBeat) {
+						SKSE::GetTaskInterface()->AddTask([]() { FaceClone(); });
+					} else if (beat == kMagickaBeat) {
+						SKSE::GetTaskInterface()->AddTask([]() {
+							if (g_taunt) {
+								Taunt::DanceMagicka();
+							}
+						});
+					}
 				} else if (g_taunt && IsEvent(a_event->tag, a_event->payload, "PIE", "$SDTtauntV2")) {
 					SKSE::GetTaskInterface()->AddTask([]() { TauntSlash(); });
+				} else {
+					using enum Shout::Payload;
+					constexpr std::pair<const char*, Shout::Payload> kPayloads[] = { { "$SDTmodeON", kTransform }, { "$SDTmodeOFF", kUntransform },
+						{ "$SDTdoppel1ON", kSummon }, { "$SDTdoppel2ON", kSummonDevil }, { "$SDTdoppelOFF", kBanish } };
+					for (const auto& [name, payload] : kPayloads) {
+						if (IsEvent(a_event->tag, a_event->payload, "PIE", name)) {
+							SKSE::GetTaskInterface()->AddTask([payload]() { Shout::MovesetPayload(payload); });
+							break;
+						}
+					}
 				}
 			} else if (a_event && a_event->holder && IsEvent(a_event->tag, a_event->payload, "PIE", "$SDTtauntdance")) {
 				const auto id = a_event->holder->GetFormID();
@@ -2544,6 +2712,9 @@ namespace
 					if (id == g_clone) {
 						g_danceCue = Clock::now();
 						HideHeldWeapons(CloneRef(id), true, "the dance started");
+						if (g_taunt) {
+							HoldDance(true);
+						}
 					}
 				});
 			}
@@ -2700,6 +2871,9 @@ namespace
 			std::scoped_lock lock(g_gateLogLock);
 			g_gateLogged.clear();
 		}
+		if (const auto n = g_emptyRefused.exchange(0)) {
+			logger::info("doppel AI: {} hand emptying(s) of the last clone refused", n);
+		}
 		if (const auto n = g_pickupBlocked.exchange(0)) {
 			logger::info("doppel AI: last clone's weapon pickups refused: {}", n);
 		}
@@ -2725,6 +2899,9 @@ namespace
 			return;
 		}
 		g_summoned = false;
+		if (g_taunt) {
+			SetTaunt(false);
+		}
 		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 			Take(player, g.outSpell, g.outEffect);
 		}
@@ -2743,12 +2920,14 @@ namespace
 		if (g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(30)) {
 			return;
 		}
-		g_taunt = true;
+		g_tauntBeats = 0;
+		SetTaunt(true);
 		g_tauntStart = Clock::now();
 		{
 			std::scoped_lock lock(g_drainLock);
 			g_tauntAlive = g_worldSeconds;
 		}
+		SyncEnd(clone, "taunt");
 		const auto pos = TauntSpot(player);
 		clone->StopCombat();
 		clone->MoveTo(player);
@@ -2757,6 +2936,7 @@ namespace
 		logger::info("doppel {:08X}: taunt ({}): placed in front", clone->GetFormID(), a_how);
 		clone->AddAnimationGraphEventSink(CueSink::Get());  // the dance's cue (no duplicate if already added)
 		CloneDance(clone->GetFormID(), 0, Clock::now());
+		Taunt::DanceStarted(clone);
 	}
 
 	// the dance is the clone's combat idle (OAR, marker 0x81A), which needs its weapon fully out: a fresh clone is still in its draw,
@@ -2832,11 +3012,45 @@ namespace
 		if (gap <= kTauntAliveGap) {
 			return;
 		}
-		g_taunt = false;
+		SetTaunt(false);
 		const auto in = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_tauntStart).count();
 		logger::info("doppel: taunt: no heartbeat from your clip for {:.1f} s ({:.1f} s after the start)", gap, in / 1000.0);
 		StopDance(a_clone, "your clip was interrupted");
 	}
+
+	// one step of your turn to the clone; the camera keeps looking where it did
+	void FaceStep(Clock::time_point a_start, Clock::time_point a_last, float a_turned)
+	{
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		auto*      clone = CloneRef(g_clone);
+		const auto now = Clock::now();
+		if (!g_taunt || !player || !clone || now - a_start > std::chrono::seconds(2)) {
+			if (std::abs(a_turned) > 0.02f) {
+				logger::info("doppel: taunt: you turned {:.0f} degrees to your doppelganger for the slash", a_turned * 57.2958f);
+			}
+			return;
+		}
+		const auto  d = clone->GetPosition() - player->GetPosition();
+		const float most = kFaceSpeed * std::min(std::chrono::duration<float>(now - a_last).count(), 0.05f);
+		if (std::hypot(d.x, d.y) > 10.0f) {
+			const float body = player->GetAngleZ();
+			const float turn = std::clamp(std::remainder(std::atan2(d.x, d.y) - body, 6.2831853f), -most, most);
+			if (std::abs(turn) > 0.002f) {
+				player->SetHeading(body + turn);
+				a_turned += turn;
+				auto* camera = RE::PlayerCamera::GetSingleton();
+				if (camera && camera->currentState && camera->currentState->id == RE::CameraStates::kThirdPerson) {
+					auto* third = static_cast<RE::ThirdPersonState*>(camera->currentState.get());
+					if (third->freeRotationEnabled) {
+						third->freeRotation.x = std::remainder(third->freeRotation.x - turn, 6.2831853f);
+					}
+				}
+			}
+		}
+		Later(16, [a_start, now, a_turned]() { FaceStep(a_start, now, a_turned); });
+	}
+
+	void FaceClone() { FaceStep(Clock::now(), Clock::now(), 0.0f); }
 
 	// main thread: the taunt's slash ($SDTtauntV2, 28.5 s in): the clone is dispelled and the player healed by 20 % of its health (1.3)
 	void TauntSlash()
@@ -2845,7 +3059,7 @@ namespace
 		if (!g_taunt || since < std::chrono::seconds(20)) {
 			return;  // too early: not the taunt clip's slash (the taunt was cut short)
 		}
-		g_taunt = false;
+		SetTaunt(false);
 		if (since > std::chrono::seconds(40)) {
 			return;
 		}
@@ -2868,16 +3082,43 @@ namespace
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		auto* process = player ? player->GetActorRuntimeData().currentProcess : nullptr;
 		if (!process || !g.combatIdle || g_playerCue >= a_start) {
+			SetOwnTaunt(false);
 			return;
 		}
 		if (a_try >= 5) {
+			SetOwnTaunt(false);
 			logger::info("doppel: taunt key: the EX Taunt clip never started ({} tries; {})", a_try, a_why);
 			return;
 		}
+		SetOwnTaunt(true);
 		const bool ok = process->PlayIdle(player, g.combatIdle, nullptr);
 		logger::info("doppel: taunt key: combat idle {} (try {}; {})", ok ? "sent" : "refused", a_try + 1, a_why);
 		const std::string why = a_why;
 		Later(400, [why, a_try, a_start]() { PlayTauntIdle(why.c_str(), a_try + 1, a_start); });
+	}
+
+	// the taunt key without the sync key: the plain combat idle, as a taunt mod plays it (OAR: the moveset's clip); no doppelganger needed.
+	// The idle needs the weapon fully out, so a sheathed one is drawn first (≤ 3 s).
+	bool g_plainWait = false;
+
+	void PlainTauntRun(int a_try)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* process = player ? player->GetActorRuntimeData().currentProcess : nullptr;
+		if (!g_plainWait || !process) {
+			return;
+		}
+		if (QuickDraw(player)) {
+			g_plainWait = false;
+			Taunt::Expect();
+			const bool ok = process->PlayIdle(player, g.combatIdle, nullptr);
+			logger::info("doppel: taunt key without the sync key: combat idle {} (after {} ms)", ok ? "sent" : "refused", a_try * 50);
+		} else if (a_try < 60) {
+			Later(50, [a_try]() { PlainTauntRun(a_try + 1); });
+		} else {
+			g_plainWait = false;
+			logger::info("doppel: taunt key without the sync key: weapon not out within 3 s");
+		}
 	}
 
 	// while the clone is out: ends (died, lost, duration, magicka), per-second cost, follow, face tint
@@ -2984,10 +3225,12 @@ namespace
 			KeepForm(clone, player);
 		}
 		PublishHands(clone, player);
-		for (const bool left : { false, true }) {
-			SyncHand(clone, player, left, "tick", !g_aiGate && clone->IsInCombat());  // with the gate the AI never picks another hand
+		if (!g_dancing) {  // an equip would end the dance
+			for (const bool left : { false, true }) {
+				SyncHand(clone, player, left, "tick", !g_aiGate && clone->IsInCombat());  // with the gate the AI never picks another hand
+			}
+			SyncShout(clone, player, "tick");
 		}
-		SyncShout(clone, player, "tick");
 		ApplyStyle(clone, player, "tick");
 		if (clone->Is3DLoaded()) {
 			ApplyLook(clone);
@@ -3051,7 +3294,8 @@ namespace
 	class EventSink final :
 		public RE::BSTEventSink<RE::TESEquipEvent>,
 		public RE::BSTEventSink<RE::TESCombatEvent>,
-		public RE::BSTEventSink<RE::TESHitEvent>
+		public RE::BSTEventSink<RE::TESHitEvent>,
+		public RE::BSTEventSink<RE::TESSpellCastEvent>
 	{
 	public:
 		static EventSink* Get()
@@ -3082,6 +3326,19 @@ namespace
 		}
 
 		// the player hit by anyone but the clone (blocked hits count, as 1.3's OnImpact): the body double's 0.3 s window
+		// a taunt mod's power cast with the recall key held: our taunt instead (its idle effect is gated)
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESSpellCastEvent* a_event, RE::BSTEventSource<RE::TESSpellCastEvent>*) override
+		{
+			if (a_event && a_event->object && a_event->object->IsPlayerRef()) {
+				for (const auto& mod : g_tauntMods) {
+					if (mod.form && mod.form->GetFormID() == a_event->spell) {
+						SKSE::GetTaskInterface()->AddTask([]() { Doppel::TauntByMod("power"); });
+					}
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* a_event, RE::BSTEventSource<RE::TESHitEvent>*) override
 		{
 			if (a_event && a_event->target && a_event->target->IsPlayerRef() &&
@@ -3125,11 +3382,17 @@ namespace Doppel
 		InstallShield();
 		InstallGuard();
 		InstallDecoyFilter();
-		if (auto* serial = SKSE::GetSerializationInterface()) {  // co-save: the player's name (see "Player name")
+		if (auto* serial = SKSE::GetSerializationInterface()) {  // co-save: the player's name (see "Player name"), the scabbard (yamato.h)
 			serial->SetUniqueID('VSDT');
-			serial->SetSaveCallback(SaveName);
+			serial->SetSaveCallback([](SKSE::SerializationInterface* a_intfc) {
+				SaveName(a_intfc);
+				Yamato::Save(a_intfc);
+			});
 			serial->SetLoadCallback(LoadName);
-			serial->SetRevertCallback(RevertName);
+			serial->SetRevertCallback([](SKSE::SerializationInterface* a_intfc) {
+				RevertName(a_intfc);
+				Yamato::Revert();
+			});
 		}
 	}
 
@@ -3203,6 +3466,7 @@ namespace Doppel
 		g.selfDestruct = Lookup<RE::SpellItem>(0x88A, kPlugin, ok);
 		g.timeSlow = Lookup<RE::SpellItem>(0x813, kPlugin, ok);
 		g.cooldown = Lookup<RE::TESGlobal>(0x87B, kPlugin, ok);
+		g.danceGate = Lookup<RE::TESGlobal>(0x800, kPlugin, ok);
 		g.combatIdle = Lookup<RE::TESIdleForm>(0x0B8C73, "Skyrim.esm", ok);
 		// Flames of Coldharbour is not a master: its hand flames (summon) and the body double's cold fire spells are optional
 		if (RE::TESDataHandler::GetSingleton()->LookupModByName(kColdharbour)) {
@@ -3214,15 +3478,11 @@ namespace Doppel
 		} else {
 			logger::info("doppel: {} not loaded: no cold fire at the summon or the body double", kColdharbour);
 		}
-		for (const auto* mod : { "Taunt Your Enemies.esp", "AbilityTaunt.esp", "ExTaunt.esp", "Unbearable Taunt Animation.esp" }) {
-			if (RE::TESDataHandler::GetSingleton()->LookupModByName(mod)) {
-				logger::info("doppel: taunt mod {} loaded: its combat idle plays the SSS taunt while the doppelganger is out", mod);
-			}
-		}
 		if (!ok) {
 			logger::error("doppel: forms missing; the doppelganger is off");
 			return false;
 		}
+		FindTauntMods();
 		for (int i = 0; i < kStyles; ++i) {
 			g_shoutMult[i] = g.styles[i]->generalData.shoutScoreMult;
 			// never backs away from its target (the clone's own styles; magic / ranged kept distance this way)
@@ -3234,6 +3494,7 @@ namespace Doppel
 		events->AddEventSink<RE::TESEquipEvent>(EventSink::Get());
 		events->AddEventSink<RE::TESCombatEvent>(EventSink::Get());
 		events->AddEventSink<RE::TESHitEvent>(EventSink::Get());
+		events->AddEventSink<RE::TESSpellCastEvent>(EventSink::Get());
 		if (auto* base = RE::TESForm::LookupByID<RE::TESNPC>(0x7)) {
 			g_defaultName = base->fullName.c_str() ? base->fullName.c_str() : "";
 			logger::info("doppel: base {:08X} default name '{}'", base->GetFormID(), g_defaultName);
@@ -3259,6 +3520,7 @@ namespace Doppel
 		if (g.cooldown) {
 			g.cooldown->value = 0.0f;
 		}
+		UpdateGate();  // a save made with the key held carries 1
 		logger::info("doppel: game loaded, not summoned");
 	}
 
@@ -3282,8 +3544,12 @@ namespace Doppel
 		g_setUp = false;
 		g_pendingShow = nullptr;
 		g_waitCue = false;
-		g_taunt = false;
+		g_dancing = false;  // before SetTaunt: no call on the old game's clone
+		SetTaunt(false);
 		g_tauntPrep = false;
+		g_plainWait = false;
+		g_syncKeyDown = false;
+		SetOwnTaunt(false);
 		g_hiddenWeapons.clear();
 		g_handSpells.clear();
 		g_style = -1;
@@ -3291,6 +3557,7 @@ namespace Doppel
 	}
 
 	bool IsSummoned() { return g_summoned; }
+	bool IsShown() { return g_revealed && CloneRef(g_clone); }
 
 	void OnSave() { KeepName("save"); }
 
@@ -3357,6 +3624,9 @@ namespace Doppel
 			SyncEnd(clone, "recall key let go");
 			return;
 		}
+		if (Dancing()) {
+			return;  // the dance has its spot
+		}
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		if (!player || !clone || !g_revealed || clone->IsDeleted() || clone->IsDead() || !clone->Is3DLoaded() || g_syncHeld) {
 			logger::info("doppel: sync: no doppelganger out");
@@ -3385,7 +3655,7 @@ namespace Doppel
 			logger::info("doppel: recall key: no doppelganger out");
 			return;
 		}
-		if (g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(33)) {
+		if (g_tauntPrep || (g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(33))) {
 			logger::info("doppel: recall key: ignored during the taunt (the dance has its spot)");
 			return;
 		}
@@ -3399,6 +3669,17 @@ namespace Doppel
 	}
 
 	bool Dancing() { return g_taunt || g_tauntPrep; }
+	bool InDance() { return g_taunt; }
+	bool DanceHeld() { return g_dancing; }
+
+	void OnTauntCancelled()
+	{
+		auto* clone = g_taunt ? CloneRef(g_clone) : nullptr;
+		if (clone && !clone->IsDead()) {
+			SetTaunt(false);
+			StopDance(clone, "you dodged / blocked");
+		}
+	}
 
 	void OnPlayerSneak(bool a_sneaking)
 	{
@@ -3559,10 +3840,45 @@ namespace Doppel
 		}
 	}
 
+	void SyncKey(bool a_down)
+	{
+		g_syncKeyDown = a_down;
+		UpdateGate();
+	}
+
+	int TauntModKey()
+	{
+		return g_tauntHotkey ? static_cast<int>(g_tauntHotkey->value) : 0;
+	}
+
+	void TauntByMod(const char* a_how)
+	{
+		if (g_syncKeyDown && KnowsShout()) {
+			logger::info("doppel: taunt mod's {} with the recall key held: our taunt", a_how);
+			TauntByKey();
+		}
+	}
+
+	void PlainTaunt()
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (!g_ready || !player || !g.combatIdle || g_plainWait || g_tauntPrep || g_ownTaunt ||
+			(g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(33))) {
+			return;
+		}
+		if (auto* right = player->GetEquippedObject(false); !right || !right->IsWeapon()) {
+			Notify("Taunt needs a weapon in the right hand");
+			logger::info("doppel: taunt key: no weapon in the right hand");
+			return;
+		}
+		g_plainWait = true;
+		PlainTauntRun(0);
+	}
+
 	void TauntByKey()
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
-		if (!g_ready || !player || !g.combatIdle || g_tauntPrep || (g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(33))) {
+		if (!g_ready || !player || !g.combatIdle || g_tauntPrep || g_ownTaunt || (g_taunt && Clock::now() - g_tauntStart < std::chrono::seconds(33))) {
 			return;  // a taunt runs, or the key already waits for one
 		}
 		// the combat idle only exists in a weapon stance: magic, shield or fists alone play nothing
@@ -3572,6 +3888,8 @@ namespace Doppel
 			logger::info("doppel: taunt key: no weapon in the right hand");
 			return;
 		}
+		g_plainWait = false;
+		SyncEnd(CloneRef(g_clone), "taunt");
 		const bool drawn = player->AsActorState()->IsWeaponDrawn();
 		const bool out = g_summoned && g_revealed && CloneRef(g_clone);
 		if (!out && !g_summoned) {
@@ -3593,25 +3911,26 @@ namespace Doppel
 			{
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (!g_summoned || !player) {
+					SetTauntPrep(false);
 					return;
 				}
 				auto*      clone = g_revealed ? CloneRef(g_clone) : nullptr;
 				const bool cloneReady = clone && QuickDraw(clone);
 				const bool ready = QuickDraw(player);  // its equip clips through too
 				if (cloneReady && ready) {
-					g_tauntPrep = false;
+					SetTauntPrep(false);
 					PlayTauntIdle(a_wasOut ? "doppelganger out" : "after the summon");
 					logger::info("doppel: taunt key: both weapons out after {} ms", a_try * 50);
 				} else if (a_try < 100) {
 					Later(50, [a_wasOut, a_try]() { Run(a_wasOut, a_try + 1); });
 				} else {
-					g_tauntPrep = false;
+					SetTauntPrep(false);
 					logger::info("doppel: taunt key: doppelganger shown {}, weapons out (player {}, clone {}) not within 5 s", clone != nullptr,
 						ready, cloneReady);
 				}
 			}
 		};
-		g_tauntPrep = true;
+		SetTauntPrep(true);
 		Wait::Run(out, 0);
 	}
 
@@ -3691,6 +4010,13 @@ namespace Doppel
 			return false;
 		}
 		return true;
+	}
+
+	void SummonCue(const char* a_why)
+	{
+		if (g_waitCue) {
+			Reveal(a_why);
+		}
 	}
 
 	void PlayerFormClip(bool a_transform, int a_stageMs)

@@ -8,7 +8,9 @@
 #include "input.h"
 #include "mimic.h"
 #include "shout.h"
+#include "taunt.h"
 #include "transform.h"
+#include "yamato.h"
 
 #include <algorithm>
 #include <cctype>
@@ -29,6 +31,7 @@ namespace
 	constexpr const char*      kSection = "SinDevilTrigger";
 	constexpr const char*      kPrefix = "sdt";
 	constexpr const char*      kDoppelSection = "Doppelganger";
+	constexpr const char*      kTauntPage = "Taunt";
 
 	// local form IDs in OmecaOneVergilSDT.esp
 	namespace ID
@@ -81,12 +84,18 @@ namespace
 			0.05f, 1.0f, "%.2f", 0.4f },
 		{ "scale", "SDT size", "Size factor while in SDT (1.20 = 20 % larger). Applies at the next SDT transformation.", Transform::kScaleMin,
 			Transform::kScaleMax, "%.2f", 1.2f },
+		{ "yamatoscabbard", "Yamato: automatic scabbard", "For Chaos Yamato: the scabbard is equipped with the sword and removed with it.", 0.0f, 1.0f,
+			nullptr, 1.0f },
+		{ "yamatodevil", "Yamato: devil sword in SDT",
+			"For Chaos Yamato: the sword and scabbard show their second look (Devil Sword Vergil, if you have that replacer) while you are in SDT. "
+			"Applies at the next transformation.",
+			0.0f, 1.0f, nullptr, 1.0f },
 		{ "doppelcost", "Magicka cost", "Duration 0: magicka per second while the doppelganger is out (and at the summon). Otherwise paid once.",
 			0.0f, 100.0f, "%.1f", 5.0f, kDoppelSection },
 		{ "doppelduration", "Duration (s)", "0 = stays while you have magicka.", 0.0f, 600.0f, "%.0f", 0.0f, kDoppelSection },
 		{ "doppelmimic", "Mimic your moves",
-			"On: the doppelganger copies your attacks, power attacks, bashes, blocks and dodges (same replacer animation and variant) and "
-			"fights on its own while you do nothing. Off: it always fights on its own.",
+			"On: the doppelganger copies your attacks, power attacks, bashes and blocks (same replacer animation and variant) and "
+			"fights on its own while you do nothing. Your dodges are copied only while you hold the recall key. Off: it always fights on its own.",
 			0.0f, 1.0f, nullptr, 1.0f, kDoppelSection },
 		{ "doppelmimictrigger", "Mimic trigger",
 			"Always: your moves are copied; hold the recall key and it also moves with you. Hold to mimic: it fights on its own; while you hold "
@@ -106,7 +115,7 @@ namespace
 			"On: the doppelganger transforms and untransforms with you. Off: a doppelganger summoned as human (weapon sheathed) stays human, "
 			"one summoned as devil (weapon drawn) stays devil.",
 			0.0f, 1.0f, nullptr, 1.0f, kDoppelSection },
-		{ "doppelghost", "Ghost: ignores hits, takes no damage", "On: no damage, no hit impact, never staggered, knocked down or paralyzed.", 0.0f, 1.0f, nullptr, 0.0f, kDoppelSection },
+		{ "doppelghost", "Ghost: ignores hits, takes no damage", "On: no damage, no hit impact, never staggered, knocked down or paralyzed, and it doesn't dodge on its own.", 0.0f, 1.0f, nullptr, 0.0f, kDoppelSection },
 		// sdtdoppelspareplayer (its melee hits pass through the player) is INI-only, default true
 		{ "doppelspareallies", "Its attacks pass through allies",
 			"On: the doppelganger's melee hits don't land on followers and everyone not hostile to you (no impact, blood or recoil). "
@@ -124,9 +133,23 @@ namespace
 			"%.0f", 10.0f, kDoppelSection },
 		{ "doppelshiftstamina", "Shift stamina cost (%)", "Doppel shift costs this share of your max stamina (0 = free).", 0.0f, 100.0f,
 			"%.0f", 10.0f, kDoppelSection },
-		{ "doppeltauntkey", "Taunt key", "Optional. Vergil's taunt: summons the doppelganger if it isn't out, it dances in front of you and "
-			"your slash dispels it at the end (heals you by 20 % of its health). A taunt mod's taunt does the same while the doppelganger is out.",
-			0.0f, 281.0f, nullptr, 0.0f, kDoppelSection, true },
+		{ "doppeltauntkey", "Taunt key", "Optional. Taunts with your moveset's combat idle; what it does in a fight: see the "
+			"options below. With the recall key held: Vergil's taunt, which summons the "
+			"doppelganger if it isn't out; it dances in front of you and your slash dispels it at the end (heals you by 20 % of its health). The recall "
+			"key does the same for the key or power of Taunt Your Enemies and Taunt Animation. If this key is the same as that mod's key, that mod "
+			"does the plain taunt.",
+			0.0f, 281.0f, nullptr, 0.0f, kDoppelSection, true, nullptr, kTauntPage },
+		{ "tauntmagicka", "Magicka back (%)", "With enemies around, a finished taunt or 8 seconds of the doppelganger's dance give back this share of your max "
+			"magicka. Nothing if you move, dodge, block or get hit before that. 0 = off.",
+			0.0f, 100.0f, "%.0f", 20.0f, kDoppelSection, false, nullptr, kTauntPage },
+		{ "tauntdraw", "Draw the enemies", "Enemies that fight your doppelganger or followers turn to you for 6 seconds. With the recall key, "
+			"they go for your dancing doppelganger until the dance ends, frightened ones once their fear is over.",
+			0.0f, 1.0f, nullptr, 1.0f, kDoppelSection, false, nullptr, kTauntPage },
+		{ "tauntenrage", "Enrage chance (%)", "Chance for each enemy to get enraged for 10 seconds: attacks more, hardly blocks. 0 = off.",
+			0.0f, 100.0f, "%.0f", 40.0f, kDoppelSection, false, nullptr, kTauntPage },
+		{ "tauntfear", "Fear chance (%)", "Chance for each enemy much weaker than you (at most 60 % of your level, or up to level 5) to flee for 10 seconds "
+			"instead. Not undead, daedra, automatons, dragons, unique or essential characters. 0 = off.",
+			0.0f, 100.0f, "%.0f", 25.0f, kDoppelSection, false, nullptr, kTauntPage },
 	};
 
 	// ===== State =====
@@ -391,6 +414,7 @@ namespace
 		Cost::Configure(Form<RE::EffectSetting>(ID::CostEffect), s, a_log);
 		Shout::SetHoldSeconds(IniFloat("holdtime").value_or(0.4f));
 		Transform::SetScale(IniFloat("scale").value_or(1.2f));
+		Yamato::Configure(IniFloat("yamatoscabbard").value_or(1.0f) != 0.0f, IniFloat("yamatodevil").value_or(1.0f) != 0.0f);
 
 		// [Doppelganger]; missing keys: the values stored in the ESP's globals
 		const auto glob = [](RE::FormID a_id, float a_default) {
@@ -409,6 +433,12 @@ namespace
 		d.shiftCost = IniFloat("doppelshiftcost", kDoppelSection).value_or(10.0f);
 		d.shiftStamina = IniFloat("doppelshiftstamina", kDoppelSection).value_or(10.0f);
 		Doppel::Configure(d);
+		Taunt::Settings t;
+		t.magicka = IniFloat("tauntmagicka", kDoppelSection).value_or(t.magicka);
+		t.draw = IniFloat("tauntdraw", kDoppelSection).value_or(1.0f) != 0.0f;
+		t.enrage = IniFloat("tauntenrage", kDoppelSection).value_or(t.enrage);
+		t.fear = IniFloat("tauntfear", kDoppelSection).value_or(t.fear);
+		Taunt::Configure(t);
 		Mimic::SetReplay(IniFloat("doppelmimic", kDoppelSection).value_or(1.0f) != 0.0f);
 		Mimic::SetTrigger(static_cast<int>(IniFloat("doppelmimictrigger", kDoppelSection).value_or(0.0f)));
 		Input::SetRecallKey(static_cast<int>(IniFloat("doppelrecallkey", kDoppelSection).value_or(0.0f)));

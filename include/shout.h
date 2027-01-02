@@ -15,6 +15,17 @@ namespace Shout
 	// main thread: the form ended by itself (duration, magicka): play the untransform clip as animation only, as a hold would.
 	// false = not possible (shout not equipped, another clip playing)
 	bool PlayUntransformClip();
+	// main thread: an animation payload of the player ($SDTmodeON / $SDTmodeOFF, $SDTdoppel1ON / $SDTdoppel2ON / $SDTdoppelOFF). Outside our
+	// own shout clips (a moveset's attack) it does what the shout would do; nothing if the state is already that one
+	enum class Payload
+	{
+		kTransform,
+		kUntransform,
+		kSummon,
+		kSummonDevil,
+		kBanish
+	};
+	void MovesetPayload(Payload a_payload);
 	// main thread: the doppelganger's own transform / untransform clip (OAR "Doppelganger - …": the clip without effects): request
 	// marker on the clone, then shoutStart + the exhale; the marker is taken again when the clip is over
 	void PlayOnClone(RE::Actor* a_clone, bool a_transform);

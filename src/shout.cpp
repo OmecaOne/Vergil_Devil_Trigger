@@ -9,12 +9,14 @@
 #include "util.h"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <set>
 
 namespace
 {
 	using namespace Util;
+	using Clock = std::chrono::steady_clock;
 
 	// ===== Forms =====
 
@@ -142,7 +144,7 @@ namespace
 	// Every press of the shout key with shout 0x826 equipped is decided as a tap (released before kHoldSeconds) or a hold (threshold
 	// reached); the transition comes from the state at that moment (TransitionFor). The DLL casts that clip's request marker, then
 	// sends the exhale; OAR plays the section of that request. A press while a clip plays after its stage ran cuts the clip; a press
-	// before its stage is ignored.
+	// before its stage is ignored, and so is a tap while a summon without its clip hasn't shown the doppelganger yet.
 	// Input: ShoutHandler::CanProcess hook (input thread); requests and clips: main thread.
 
 	std::atomic<float> g_holdSeconds{ 0.4f };  // INI sdtholdtime (menu changes apply at once)
@@ -157,15 +159,25 @@ namespace
 
 	int           g_reqClip = -1;  // main thread: the clip the current press asks for, -1 none
 	std::uint32_t g_reqPress = 0;
+	Clock::time_point g_reqAt{};  // when that clip was asked for
 	int           g_retries = 0;
 	constexpr int kMaxRetries = 3;
 	constexpr int kRetryMs = 120;
+	constexpr int kExhaleMs = 30;  // shoutStart to exhale: in the same frame the graph refuses the exhale
 
-	// No clip marker by then (30 ms + the retries = 390 ms at most, plus some frames): the press's stage runs without the clip.
+	// No clip marker by then (30 ms + the retries of a refused exhale = 480 ms at most, plus some frames): the press's stage runs without the clip.
 	// Happens when OAR is older than 3.1.0 (2.x has no functions, so no marker; 3.0.x misreads IsEquippedShout), another mod's shout clip
 	// wins, or the graph refuses the exhale.
 	constexpr int kClipWaitMs = 600;
 	std::uint32_t g_fallbackPress = 0;  // main thread: the last press whose stage ran without its clip
+
+	// The graph can accept the exhale and still not play our clip (seen with the first shout after the game's start). The marker normally
+	// comes within ~20 ms: none by kNoClipRetryMs = the exhale is sent once more. While no marker has ever come, only for the first
+	// press: the clip may well play there, just without a marker, and a resend would restart it every time.
+	constexpr int kNoClipRetryMs = 200;
+	bool          g_markerSeen = false;   // main thread: a clip marker came since the game started
+	bool          g_blindRetry = false;  // main thread: resent once without ever having seen a marker
+	constexpr auto kSummonPending = std::chrono::seconds(3);
 
 	void SendExhale(std::uint32_t a_press);
 	void RetryExhale(std::uint32_t a_press, const char* a_why);
@@ -199,11 +211,27 @@ namespace
 		}
 	}
 
+	// main thread: a summon was asked for, its clip hasn't started and the doppelganger isn't visible yet: a tap then
+	// is an impatient second try, not a banish
+	bool SummonPending()
+	{
+		return (g_reqClip == kSummon || g_reqClip == kSummonDevil) && g_pressFired.load() != g_reqPress && Doppel::IsSummoned() &&
+			!Doppel::IsShown() && Clock::now() - g_reqAt < kSummonPending;
+	}
+
 	// the press is decided: request marker, then (a frame later, so the marker is on) the exhale into the graph
 	void DecidePress(std::uint32_t a_press, bool a_hold)
 	{
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		if (!player || a_press != g_press.load() || !ShoutEquipped(player)) {
+			return;
+		}
+		if (!a_hold && SummonPending()) {
+			logger::info("shout: tap ignored, the doppelganger is still on its way");
+			if (g_fallbackPress == g_reqPress) {
+				g_fallbackPress = a_press;
+			}
+			g_reqPress = a_press;  // the summon's clip may still start: it belongs to this press now
 			return;
 		}
 		const bool drawn = player->AsActorState()->IsWeaponDrawn();  // ActorState is a non-first base: AsActorState(), not an upcast
@@ -218,6 +246,7 @@ namespace
 			return;
 		}
 		g_reqClip = clip;
+		g_reqAt = Clock::now();
 		ApplyRequest(player);
 		if (!a_hold && (clip == kSummon || clip == kSummonDevil || clip == kBanish)) {
 			Doppel::TapSyncFx(kClipName[clip]);  // the sync sparks as soon as the tap is decided
@@ -229,7 +258,7 @@ namespace
 		const bool start = player->NotifyAnimationGraph("shoutStart");
 		logger::info("shout: {} ({}, weapon {}) -> {} clip; shoutStart {}", a_hold ? "hold" : "tap", StateName(), drawn ? "drawn" : "sheathed",
 			kClipName[g_reqClip], start ? "accepted" : "refused");
-		Later(30, [a_press]() { SendExhale(a_press); });
+		Later(kExhaleMs, [a_press]() { SendExhale(a_press); });
 		Later(kClipWaitMs, [a_press, clip]() { ClipFallback(a_press, clip); });
 		if (!a_hold) {
 			Later(kSyncFallbackMs, []() { Doppel::Sync("fallback after the tap"); });
@@ -249,13 +278,23 @@ namespace
 		const bool  start = p->NotifyAnimationGraph("shoutStart");
 		const char* exhale = p->AsActorState()->IsWeaponDrawn() ? "CombatReady_BreathExhaleShort" : "MT_BreathExhaleShort";
 		const bool  ok = p->NotifyAnimationGraph(exhale);
-		logger::info("shout: shoutStart {}, {} {}", start ? "accepted" : "refused", exhale, ok ? "accepted" : "refused");
+		const bool  asked = g.request[g_reqClip] && p->AsMagicTarget()->HasMagicEffect(g.request[g_reqClip]);  // OAR's condition
+		logger::info("shout: shoutStart {}, {} {} (request marker {})", start ? "accepted" : "refused", exhale, ok ? "accepted" : "refused",
+			asked ? "on" : "off");
 		if (!ok) {
 			RetryExhale(a_press, "exhale refused");
+		} else if (g_retries == 0 && (g_markerSeen || !g_blindRetry)) {
+			Later(kNoClipRetryMs, [a_press]() {
+				if (g_retries == 0 && g_fallbackPress != a_press && g_pressFired.load() != a_press) {
+					g_blindRetry = g_blindRetry || !g_markerSeen;
+					RetryExhale(a_press, "exhale accepted, but no clip");
+				}
+			});
 		}
 	}
 
-	// main thread: leave the shout state (shoutStop), then send the exhale again (sections have replaceOnEcho)
+	// main thread: leave the shout state (shoutStop), enter it again (shoutStart), then the exhale, like a new press (sections have
+	// replaceOnEcho)
 	void RetryExhale(std::uint32_t a_press, const char* a_why)
 	{
 		auto* p = RE::PlayerCharacter::GetSingleton();
@@ -263,12 +302,20 @@ namespace
 			return;
 		}
 		if (++g_retries > kMaxRetries) {
-			logger::warn("shout: {}; gave up after {} retries", a_why, kMaxRetries);
+			const bool left = p->NotifyAnimationGraph("shoutStop");  // not left standing in the inhale
+			logger::warn("shout: {}; gave up after {} retries, shoutStop {}", a_why, kMaxRetries, left ? "accepted" : "refused");
 			return;
 		}
 		const bool stop = p->NotifyAnimationGraph("shoutStop");
 		logger::info("shout: {}; shoutStop {}, retry {} in {} ms", a_why, stop ? "accepted" : "refused", g_retries, kRetryMs);
-		Later(kRetryMs, [a_press]() { SendExhale(a_press); });
+		Later(kRetryMs, [a_press]() {
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player || a_press != g_press.load() || g_reqPress != a_press || g_reqClip < 0 || g_pressFired.load() == a_press) {
+				return;
+			}
+			player->NotifyAnimationGraph("shoutStart");
+			Later(kExhaleMs, [a_press]() { SendExhale(a_press); });
+		});
 	}
 
 	// main thread: a new press cuts a running clip; otherwise nothing plays until the press is decided (DecidePress sends shoutStart)
@@ -383,6 +430,7 @@ namespace
 				logger::info("shout: {} clip is a second shout of the same press; ignored", kClipName[a_clip]);
 				return;
 			}
+			g_markerSeen = true;
 			g_pressFired = g_reqPress;
 		} else {
 			logger::info("shout: {} clip marker came from the save; stage runs at the payload time", kClipName[a_clip]);
@@ -419,6 +467,20 @@ namespace
 			g_reqClip = -1;
 			ApplyRequest(RE::PlayerCharacter::GetSingleton());
 		}
+	}
+
+	// ===== Moveset payloads =====
+	//
+	// Movesets made for 1.x (YongRiMing's Yamato) play copies of our clips as attacks, with the payloads that cast 1.3's trigger spells.
+	// Our own shout clips carry the same payloads (for the visuals in the Payload Interpreter INI), so they don't count while one is
+	// asked for or playing.
+	constexpr int  kSummonCueMs = 990;   // the summon clip's sound cue; the movesets' copies don't have it
+	constexpr int  kStreaksMs = 875;     // the summon clip's PIE.$SDTdoppelStreaks; not in the copies either
+	constexpr auto kRequestWindow = std::chrono::seconds(3);
+
+	bool OwnClip()
+	{
+		return g_playerClip.load() || (g_reqClip >= 0 && Clock::now() - g_reqAt < kRequestWindow);
 	}
 
 	// markers seen by Start (or, restored from a save, by their first Update)
@@ -618,12 +680,52 @@ namespace Shout
 		}
 		const auto press = ++g_press;  // as if the player had held the key: the untransform section plays (animation only)
 		g_reqClip = kUntransform;
+		g_reqAt = Clock::now();
 		g_reqPress = press;
 		g_retries = 0;
 		ApplyRequest(player);
 		logger::info("shout: untransform clip requested (the form ended)");
 		Later(30, [press]() { SendExhale(press); });
 		return true;
+	}
+
+	void MovesetPayload(Payload a_payload)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (!g_ready || !player || player->IsDead() || OwnClip()) {
+			return;
+		}
+		const bool form = a_payload == Payload::kTransform || a_payload == Payload::kUntransform;
+		const bool on = a_payload != Payload::kUntransform && a_payload != Payload::kBanish;
+		if ((form ? Transform::IsTransformed(player) : Doppel::IsSummoned()) == on) {
+			return;  // already there (every attack of a transform combo carries the payload)
+		}
+		int clip = on ? kTransform : kUntransform;
+		if (!form) {
+			switch (Doppel::Toggle(a_payload == Payload::kSummonDevil)) {
+			case Doppel::Tap::kSummon:
+				clip = kSummon;
+				break;
+			case Doppel::Tap::kSummonDevil:
+				clip = kSummonDevil;
+				break;
+			case Doppel::Tap::kBanish:
+				clip = kBanish;
+				break;
+			default:
+				return;  // refused: Toggle told the player why
+			}
+			Doppel::TapSyncFx(kClipName[clip]);
+		}
+		logger::info("shout: {} by a moveset's payload ({})", kClipName[clip], StateName());
+		if (form) {
+			Doppel::PlayerFormClip(on, kPayloadMs[clip]);
+		}
+		Later(kPayloadMs[clip], [clip]() { RunPayload(RE::PlayerCharacter::GetSingleton(), clip); });
+		if (!form && on) {
+			Later(kStreaksMs, []() { Doppel::StreaksFromHand(); });
+			Later(kSummonCueMs, []() { Doppel::SummonCue("moveset summon"); });
+		}
 	}
 
 	void PlayOnClone(RE::Actor* a_clone, bool a_transform)

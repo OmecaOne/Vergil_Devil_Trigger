@@ -114,11 +114,12 @@ namespace
 		ImGuiMCP::PopID();
 	}
 
-	// the options of one INI section (nullptr: [SinDevilTrigger])
-	void RenderSection(const char* a_section)
+	// the options of one page; an option without its own page is on the one named like its INI section (none: [SinDevilTrigger])
+	void RenderPage(std::string_view a_page)
 	{
 		for (const auto& option : Settings::Options()) {
-			if (option.section == a_section || (option.section && a_section && std::string_view(option.section) == a_section)) {
+			const char* page = option.page ? option.page : option.section;
+			if (a_page == (page ? page : "")) {
 				RenderOption(option);
 			}
 		}
@@ -129,14 +130,21 @@ namespace
 		ImGuiMCP::TextWrapped("%s", "Changes apply at once and are saved to OmecaOneVergilSDT.ini. Effect bonuses (attack speed, movement, "
 									"stamina, health regen, armor, resist, shout cooldown) and the size apply at the next transformation. "
 									"Hover a setting for details.");
-		RenderSection(nullptr);
+		RenderPage("");
 	}
 
 	void __stdcall RenderDoppelganger()
 	{
 		ImGuiMCP::TextWrapped("%s", "Changes apply at once and are saved to OmecaOneVergilSDT.ini ([Doppelganger]). Tap the shout to summon "
 									"(weapon sheathed: human, drawn: devil) or banish. Hover a setting for details.");
-		RenderSection("Doppelganger");
+		RenderPage("Doppelganger");
+	}
+
+	void __stdcall RenderTaunt()
+	{
+		ImGuiMCP::TextWrapped("%s", "Changes apply at once and are saved to OmecaOneVergilSDT.ini ([Doppelganger]). The effects below the key belong to "
+									"the plain taunt (taunt key alone) with enemies around. Hover a setting for details.");
+		RenderPage("Taunt");
 	}
 }
 
@@ -152,6 +160,7 @@ namespace Menu
 		SKSEMenuFramework::SetSection("Vergil's Devil Trigger");
 		SKSEMenuFramework::AddSectionItem("Doppelganger", RenderDoppelganger);
 		SKSEMenuFramework::AddSectionItem("Sin Devil Trigger", RenderTransformation);
+		SKSEMenuFramework::AddSectionItem("Taunt", RenderTaunt);
 		SKSEMenuFramework::AddInputEvent(OnMenuInput);
 		logger::info("menu: settings page registered");
 	}

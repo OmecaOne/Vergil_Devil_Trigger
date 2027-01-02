@@ -2,6 +2,8 @@
 
 #include "mimic.h"
 #include "doppel.h"
+#include "taunt.h"
+#include "util.h"
 
 #include "TrueDirectionalMovementAPI.h"
 
@@ -133,10 +135,62 @@ namespace
 		return !lower.contains("dummy") && !lower.contains("combatidle") && !lower.contains("shout_");
 	}
 
+	// ===== Taunt cancel: which of the player's clips play (see CutTaunt below) =====
+
+	std::atomic<const RE::hkbClipGenerator*> g_tauntClip{ nullptr };  // the player's running combat idle (a taunt), only compared
+	std::atomic<Clock::duration::rep>        g_dodgeClipAt{ 0 };      // the player's last dodge clip start
+
+	void NotePlayerClip(const RE::hkbClipGenerator* a_clip, const RE::hkbContext& a_context)
+	{
+		const char* name = a_clip->animationName.c_str();
+		const auto  graph = name ? GraphOf(a_context) : nullptr;
+		if (!graph || !graph->holder || !graph->holder->IsPlayerRef()) {
+			return;
+		}
+		std::string lower = name;
+		std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lower.contains("combatidle")) {
+			std::string project = graph->projectName.c_str() ? graph->projectName.c_str() : "";
+			std::ranges::transform(project, project.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (project.contains("firstperson")) {
+				return;  // both graphs run: only the body's clip counts
+			}
+			g_tauntClip = a_clip;
+			SKSE::GetTaskInterface()->AddTask(Taunt::ClipStarted);
+		} else if (lower.contains("dodge")) {
+			g_dodgeClipAt = Clock::now().time_since_epoch().count();
+		}
+	}
+
+	// log: the clone's clips while it dances (what follows its dance clip ended it)
+	std::atomic<const RE::hkbClipGenerator*> g_danceClip{ nullptr };  // only compared
+	std::atomic<int>                         g_danceClips{ 0 };
+
+	void NoteDanceClip(const RE::hkbClipGenerator* a_clip, const RE::hkbContext& a_context)
+	{
+		const auto graph = Doppel::InDance() ? GraphOf(a_context) : nullptr;
+		if (!graph || !graph->holder || graph->holder != g_clone.load()) {
+			return;
+		}
+		const char*      raw = a_clip->animationName.c_str();
+		std::string_view name = raw ? raw : "?";
+		std::string      lower{ name };
+		std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lower.contains("combatidle")) {
+			g_danceClip = a_clip;
+			g_danceClips = 0;
+		} else if (!Doppel::DanceHeld() || ++g_danceClips > 12) {
+			return;
+		}
+		logger::info("mimic: the clone's clip while it dances: {}", name);
+	}
+
 	struct Activate
 	{
 		static void thunk(RE::hkbClipGenerator* a_this, const RE::hkbContext& a_context)
 		{
+			NotePlayerClip(a_this, a_context);
+			NoteDanceClip(a_this, a_context);
 			if (!SinglePlay(a_this)) {
 				func(a_this, a_context);
 				return;
@@ -166,6 +220,15 @@ namespace
 	{
 		static void thunk(RE::hkbClipGenerator* a_this, const RE::hkbContext& a_context)
 		{
+			const RE::hkbClipGenerator* taunt = a_this;
+			if (g_tauntClip.compare_exchange_strong(taunt, nullptr)) {
+				const auto* animation = a_this->binding ? a_this->binding->animation.get() : nullptr;
+				const float share = animation && animation->duration > 0.0f ? a_this->localTime / animation->duration : 0.0f;
+				SKSE::GetTaskInterface()->AddTask([share]() { Taunt::ClipEnded(share); });
+			}
+			if (const RE::hkbClipGenerator* dance = a_this; g_danceClip.compare_exchange_strong(dance, nullptr) && Doppel::InDance()) {
+				logger::info("mimic: the clone's dance clip ended after {:.1f} s", a_this->localTime);
+			}
 			func(a_this, a_context);  // OAR drops its ActiveClip here (and may write back the index it saw at Activate)
 			std::optional<std::uint16_t> original;
 			{
@@ -256,6 +319,7 @@ namespace
 	};
 	CloneDodge g_cloneDodge;
 	int        g_dodgeLogs = 0;
+	int        g_ownDodges = 0;  // g_logLock: the player's dodges not copied
 
 	std::mutex                g_queueLock;
 	std::condition_variable   g_queueCv;
@@ -295,14 +359,24 @@ namespace
 		return out;
 	}
 
+	// every dodge event, its stops too
+	bool IsDodge(const std::string& a_lower) { return a_lower.contains("dodge"); }
+
 	// moves: attacks + power attacks (vanilla, MCO, BFCO), bashes, blocks, dodges (TK Dodge, DMCO and others with "dodge" in the name)
 	bool IsMove(const std::string& a_lower)
 	{
 		constexpr std::string_view prefixes[] = { "attack", "bash", "block", "mco_", "bfco" };
-		return std::ranges::any_of(prefixes, [&](std::string_view p) { return a_lower.starts_with(p); }) || a_lower.contains("dodge");
+		return std::ranges::any_of(prefixes, [&](std::string_view p) { return a_lower.starts_with(p); }) || IsDodge(a_lower);
 	}
 
 	bool IsStop(const std::string& a_lower) { return a_lower.contains("stop") || a_lower.ends_with("end"); }
+
+	// what a hit or a death sends: passes even while the clone dances
+	bool IsHitReaction(const std::string& a_lower)
+	{
+		constexpr std::string_view parts[] = { "stagger", "recoil", "ragdoll", "getup", "death", "bleedout", "knock", "killmove", "pa_" };
+		return std::ranges::any_of(parts, [&](std::string_view p) { return a_lower.contains(p); });
+	}
 
 	// JumpStandingStart, JumpDirectionalStart: copied, but not part of IsMove (the clone's own JumpFall / JumpLand* must always pass)
 	bool IsJumpStart(const std::string& a_lower) { return a_lower.starts_with("jump") && a_lower.ends_with("start"); }
@@ -324,7 +398,7 @@ namespace
 		if (IsStop(a_lower)) {
 			return Kind::kPlain;
 		}
-		if (a_lower.contains("dodge")) {
+		if (IsDodge(a_lower)) {
 			return Kind::kDodge;
 		}
 		const bool attack = a_lower.starts_with("attack") || a_lower.starts_with("bash") || a_lower.starts_with("mco_") ||
@@ -1324,6 +1398,15 @@ namespace
 		if (!move || !Copying() || !g_cloneHandle.load()) {
 			return;
 		}
+		// a dodge is copied only while the clone moves with the player (recall key held): otherwise it stands elsewhere, and your dodge
+		// would end its combo. It doesn't hold the clone's AI either.
+		if (IsDodge(lower) && !g_syncHeld.load()) {
+			std::scoped_lock lock(g_logLock);
+			if (++g_ownDodges == 1) {
+				logger::info("mimic: your '{}' not copied (recall key not held)", a_event);
+			}
+			return;
+		}
 		if (lower == "blockstart") {
 			g_blockHeld = true;
 		} else if (lower == "blockstop") {
@@ -1348,11 +1431,40 @@ namespace
 		g_queueCv.notify_one();
 	}
 
+	// ===== Taunt cancel =====
+	// The graph's combat idle state (every taunt clip, from any mod) has no transition for a dodge or a block, only for IdleStop: both were
+	// dropped until the clip ended, and no annotation can change that. So a dodge / block start during a taunt sends IdleStop in its place
+	// and then the event itself, until it took (the graph takes one transition per update, so never both in one frame).
+
+	std::atomic<bool> g_cutting{ false };
+	std::atomic<bool> g_cutBlockEnded{ false };  // blockStop seen meanwhile: the block is not started any more
+	constexpr int     kCutStepMs = 30;
+	constexpr int     kCutTries = 15;
+
+	bool IsCutEvent(std::string_view a_lower)
+	{
+		return a_lower == "dodge" || a_lower == "blockstart" || a_lower == "tkdodgeforward" || a_lower == "tkdodgeback" ||
+		       a_lower == "tkdodgeleft" || a_lower == "tkdodgeright";
+	}
+
+	// third person only: in first person the combat idle ignores IdleStop. bAnimationDriven: on for as long as the state is active
+	bool InTaunt(RE::PlayerCharacter* a_player)
+	{
+		bool driven = false;
+		const auto* camera = RE::PlayerCamera::GetSingleton();
+		return g_tauntClip.load() && camera && !camera->IsInFirstPerson() && a_player->GetGraphVariableBool("bAnimationDriven", driven) && driven;
+	}
+
+	void CutStep(std::string a_event, int a_try, Clock::time_point a_start);
+
+	// the player's graph event (any thread); true: taken over, it reaches the graph a moment later
+	bool CutTaunt(RE::IAnimationGraphManagerHolder* a_holder, const RE::BSFixedString& a_event);
+
 	struct PlayerNotify
 	{
 		static bool thunk(RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_event)
 		{
-			const bool ok = func(a_this, a_event);
+			const bool ok = (a_event.c_str() && CutTaunt(a_this, a_event)) || func(a_this, a_event);
 			if (ok && a_event.c_str() && g_cloneHandle.load(std::memory_order_relaxed)) {
 				OnPlayerEvent(a_this, a_event.c_str());
 			}
@@ -1360,6 +1472,46 @@ namespace
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
+	bool CutTaunt(RE::IAnimationGraphManagerHolder* a_holder, const RE::BSFixedString& a_event)
+	{
+		if (g_cutting.load()) {
+			if (_stricmp(a_event.c_str(), "blockStop") == 0) {
+				g_cutBlockEnded = true;
+			}
+			return false;
+		}
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (!g_tauntClip.load() || !player || !IsCutEvent(Lower(a_event.c_str())) || !InTaunt(player) || g_cutting.exchange(true)) {
+			return false;
+		}
+		g_cutBlockEnded = false;
+		const auto now = Clock::now();
+		const bool stopped = PlayerNotify::func(a_holder, RE::BSFixedString("IdleStop"));
+		logger::info("taunt cancel: your '{}' ends the taunt (IdleStop {})", a_event.c_str(), stopped ? "accepted" : "refused");
+		Util::Later(kCutStepMs, [event = std::string(a_event.c_str()), now]() { CutStep(event, 0, now); });
+		return true;
+	}
+
+	// main thread: the event once more unless it already took (an IdleStop with block held goes straight into the block)
+	void CutStep(std::string a_event, int a_try, Clock::time_point a_start)
+	{
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		const bool block = Lower(a_event) == "blockstart";
+		const bool done = player && (block ? player->IsBlocking() : g_dodgeClipAt.load() >= a_start.time_since_epoch().count());
+		const bool dropped = block && g_cutBlockEnded.load();
+		if (a_try == 0) {
+			Doppel::OnTauntCancelled();
+		}
+		if (!player || done || dropped || a_try >= kCutTries) {
+			g_cutting = false;
+			logger::info("taunt cancel: '{}' {} after {} ms ({} tries)", a_event, done ? "started" : dropped ? "let go" : "never started",
+				std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - a_start).count(), a_try);
+			return;
+		}
+		PlayerNotify::func(player, RE::BSFixedString(a_event));
+		Util::Later(kCutStepMs, [a_event, a_try, a_start]() { CutStep(a_event, a_try + 1, a_start); });
+	}
 
 	void Clear()
 	{
@@ -1387,8 +1539,9 @@ namespace
 		g_cloneDodge = {};
 		g_dodgeLogs = 0;
 		std::scoped_lock lock(g_logLock);
+		g_ownDodges = 0;
 		for (const auto& [name, count] : g_refused) {
-			logger::info("mimic: the clone's own '{}' refused {}x while the player acted", name, count);
+			logger::info("mimic: the clone's own '{}' refused {}x", name, count);
 		}
 		if (g_forcedBlocks) {
 			logger::info("mimic: the clone's attack cut {}x for your block", g_forcedBlocks);
@@ -1492,6 +1645,8 @@ namespace Mimic
 	{
 		g_clone = nullptr;
 		g_cloneHandle = 0;
+		g_tauntClip = nullptr;
+		g_cutting = false;  // its next step was dropped with the old game
 		Clear();
 	}
 
@@ -1538,8 +1693,29 @@ namespace Mimic
 
 	bool PerformAction(RE::Actor* a_actor, RE::DefaultObjectID a_action) { return Perform(a_actor, a_action); }
 
-	bool AllowCloneEvent(RE::Actor* a_clone, const RE::BSFixedString& a_event)
+	bool AllowCloneEvent(RE::Actor* a_clone, const RE::BSFixedString& a_event, bool a_ghost)
 	{
+		// a ghost has nothing to dodge: its own dodges (NPC dodge mods) would only end its attacks, whether it copies you or not
+		if (a_ghost && !t_forwarding && a_event.c_str()) {
+			if (const auto lower = Lower(a_event.c_str()); IsDodge(lower) && !IsStop(lower)) {
+				std::scoped_lock lock(g_logLock);
+				if (++g_refused[a_event.c_str()] == 1) {
+					logger::info("mimic: the clone's own '{}' refused (ghost)", a_event.c_str());
+				}
+				return false;
+			}
+		}
+		// the dance draws the enemies to the clone: its combat AI must not break off the dance to fight back
+		if (Doppel::InDance() && !t_forwarding && a_event.c_str()) {
+			const auto lower = Lower(a_event.c_str());
+			if (IsCastStart(lower) || (!IsStop(lower) && (IsMove(lower) || (Doppel::DanceHeld() && !IsHitReaction(lower))))) {
+				std::scoped_lock lock(g_logLock);
+				if (++g_refused[a_event.c_str()] == 1) {
+					logger::info("mimic: the clone's own '{}' refused (it dances)", a_event.c_str());
+				}
+				return false;
+			}
+		}
 		const bool held = g_blockHeld.load(std::memory_order_relaxed) || g_syncHeld.load(std::memory_order_relaxed);
 		if (t_forwarding || !Copying() || !a_event.c_str() ||
 			(!held && Clock::now().time_since_epoch().count() > g_activeUntil.load(std::memory_order_relaxed))) {

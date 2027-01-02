@@ -1,13 +1,15 @@
 # Vergil's Sin Devil Trigger (SKSE plugin)
 
 Source of `VergilSinDevilTrigger.dll`, the SKSE plugin of
-[Vergil's Sin Devil Trigger](https://www.nexusmods.com/skyrimspecialedition/mods/93726) on Nexus Mods (version 2.0.0),
+[Vergil's Sin Devil Trigger](https://www.nexusmods.com/skyrimspecialedition/mods/93726) on Nexus Mods (version 2.1.0),
 by OmecaOne. Repository: https://github.com/OmecaOne/Vergil_Devil_Trigger
 The plugin implements the mod natively (no Papyrus scripts):
 - one all-in-one shout: tap to summon / dismiss the doppelganger, hold for the Sin Devil Trigger transformation;
 - the transformation: buffs, magicka cost, size, and the devil costume drawn over the worn gear (it forms and dissolves);
 - the doppelganger: a copy of the player that holds the player's gear and copies their moves and casts. It has a recall / sync
-  key, a shift key (swap places, body double), the SSS taunt, and a stand guard while the player blocks.
+  key, a shift key (swap places, body double), the SSS taunt, and a stand guard while the player blocks;
+- the taunt: draws, enrages or frightens the enemies around and gives magicka back; a dodge or block cancels it;
+- optional support for Chaos Yamato: its scabbard, and its devil sword models during the transformation.
 
 The DLL alone does nothing: it looks up forms in `OmecaOneVergilSDT.esp`, which ships with the Nexus release
 together with the meshes, textures, sounds, Open Animation Replacer sections and `OmecaOneVergilSDT.ini`.
@@ -60,6 +62,8 @@ folder `Vergil's Sin Devil Trigger` there (another name: `-DMOD_NAME="<name>"`, 
 | `src/visual.cpp` | the costume drawn over the worn gear (visual-only), its fade in / out, preloading |
 | `src/doppel.cpp` | the doppelganger: spawn / banish, gear, combat style and AI gates, stats, perks, ghost shield, friendly hits, player name, effects, taunt, sneak, keys |
 | `src/mimic.cpp` | the doppelganger copies the player's moves, casts and OAR animation picks |
+| `src/taunt.cpp` | what a taunt or the doppelganger's dance does to the enemies (draw, enrage, fear), magicka back |
+| `src/yamato.cpp` | Chaos Yamato: automatic scabbard, devil sword models during the transformation |
 | `src/mute.cpp` | the doppelganger never speaks |
 | `src/util.cpp` | form lookup, effects, delayed tasks |
 | `include/PrecisionAPI.h`, `include/TrueDirectionalMovementAPI.h` | third-party API headers |
@@ -71,6 +75,7 @@ folder `Vergil's Sin Devil Trigger` there (another name: `-DMOD_NAME="<name>"`, 
 - Darenii ([Flames of Coldharbour](https://www.nexusmods.com/skyrimspecialedition/mods/85425)): the cold fire hand flames and
   ground fire hazard used at the summon and banish, and the body double's cold fire spells.
 - ap05 (Judgement Cut End - ap05's Remake): effects, sounds and meshes the mod builds on.
+- ItsMern ([Fitting Room](https://www.nexusmods.com/skyrimspecialedition/mods/185342), GPL-3.0): the two weapon model hooks in `src/yamato.cpp` follow its `WeaponHooks.cpp`.
 - Kittytail: the arrival streak mesh (Wizarding Traversal) and the BodyRushingFireEffect flames of the devil form.
 
 ## License

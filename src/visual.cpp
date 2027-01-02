@@ -25,6 +25,8 @@
 
 #include "visual.h"
 
+#include "yamato.h"
+
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -391,6 +393,29 @@ namespace Visual
 			return -1;
 		}
 
+		// A worn Yamato scabbard shows its devil version: that armor's armature over the worn one's, .item stays the worn one. Returns the
+		// worn scabbard's slots the devil version doesn't have (its lace), to be hidden.
+		std::uint32_t StageScabbard(RE::BipedAnim* a_biped, const RE::BSTSmartPointer<RE::BipedAnim>& a_holder, RE::TESRace* a_race, bool a_female)
+		{
+			auto* worn = a_biped->objects[RE::BIPED_OBJECTS::kShield].item;
+			auto* devil = Yamato::DevilScabbard(worn);
+			if (!devil) {
+				return 0;
+			}
+			ApplyArmorAddon(devil, a_race, a_holder, a_female);
+			const auto    staged = StagedCoverage(a_biped, devil);
+			std::uint32_t rest = 0;
+			for (std::uint32_t bit = 0; bit < 32; ++bit) {
+				if (staged >> bit & 1u) {
+					a_biped->objects[bit].item = worn;
+				} else if (staged && a_biped->objects[bit].item == worn) {
+					rest |= 1u << bit;
+				}
+			}
+			logger::info("visual: devil scabbard staged 0x{:08X}, hidden 0x{:08X}", staged, rest);
+			return rest;
+		}
+
 		// after the engine's pass: stage the costume, report the real armor in its slots, hide the other slots, jewelry and head
 		void Dress(RE::Actor* a_actor, bool firstPerson, const RealWorn& a_real, std::uint32_t a_prevHidden, std::uint32_t a_generation)
 		{
@@ -434,6 +459,7 @@ namespace Visual
 					}
 					hide |= 1u << bit;
 				}
+				hide |= StageScabbard(biped, holder, race, base->IsFemale());
 				if (hide) {
 					HideNodes(biped, hide);
 				}
@@ -849,6 +875,9 @@ namespace Visual
 			}
 			logger::info("visual: {:08X} fade {} done ({}): costume {}", actor->GetFormID(), want ? "in" : "out", a_why, want ? "on" : "off");
 			Rebuild(actor);
+			if (want) {
+				Yamato::Refresh(actor);  // off: done when the dissolve started
+			}
 		}
 
 		// the layer sits in a mod slot, so the engine leaves the shapes with a body partition (SBP 32: body, head, arms, claws) hidden;
@@ -983,6 +1012,9 @@ namespace Visual
 		if (Rebuild(a_actor) && fade) {
 			StartFade(a_actor->GetHandle(), generation);
 		}
+		if (!a_costume || !fade) {  // a forming costume: at its end
+			Yamato::Refresh(a_actor);
+		}
 	}
 
 	static float FadeWhole(RE::Actor* a_actor, bool a_in, float a_holdSeconds)
@@ -1054,6 +1086,13 @@ namespace Visual
 			node->GetFlags().set(RE::NiAVObject::Flag::kHidden);
 		}
 		return static_cast<int>(nodes.size());
+	}
+
+	bool IsDressed(RE::FormID a_actor)
+	{
+		std::scoped_lock lock(g_lock);
+		const auto it = g_states.find(a_actor);
+		return it != g_states.end() && it->second.costume;
 	}
 
 	void Reset()
